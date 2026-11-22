@@ -976,6 +976,11 @@ def _verified_label(x):
     return '未核实'
 
 
+def _clean_meta(value):
+    text=str(value or '').strip()
+    return '' if text.lower() in {'unknown','none','n/a','无','未知'} else text
+
+
 def long_term_themes(items):
     """One row per (mainline, event): the long-term attention board, deterministic."""
     themes=[]
@@ -983,10 +988,19 @@ def long_term_themes(items):
         group=[x for x in _shown(items) if line in set(lines_of(x))]
         reps,_siblings=group_by_event(group)
         for x in sorted(reps,key=_order_key)[:3]:
-            gaps=[g for g in (x.get('analysis') or {}).get('gaps') or []
+            a=x.get('analysis') or {}
+            gaps=[g for g in a.get('gaps') or []
                   if isinstance(g,dict) and g.get('missing')]
             trigger=_one_line(gaps[0].get('missing'),56) if gaps else '出现独立来源或付费/政策落地证据'
+            acts=a.get('actions') or []
+            kc=[str(c).strip() for c in (a.get('kill_criteria') or []) if str(c).strip()]
+            action=(f"{acts[0].get('step','')}（完成标准：{acts[0].get('done_when','')}）"
+                    if acts and isinstance(acts[0],dict) else '维持监测，不启动新动作。')
+            stop=kc[0] if kc else (f'一旦确认：{gaps[0].get("missing","")}' if gaps else '')
             themes.append({'line':line,'title':_action_title(x) or _one_line(x.get('title',''),56),
+                           'summary':_one_line(str(a.get('summary_zh') or '').strip(),240),
+                           'so_what':_clean_meta(a.get('so_what')),'why_now':_clean_meta(a.get('why_now')),
+                           'action':action,'stop':stop,'readiness':readiness_of(x),'market':_market(x),
                            'angles':_angles(x),'evidence':_evidence_text(x),
                            'verified':_verified_label(x),'trigger':trigger,
                            'source':x.get('source_name','Unknown'),'url':x.get('url',''),
