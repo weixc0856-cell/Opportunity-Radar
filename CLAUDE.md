@@ -76,9 +76,9 @@ Opportunity 只创建 `signal_detected`，不自动声称 problem/buyer/payment 
 日报每日 06:00，周报/月报/年报由 `--period auto` 按周日或逾期 7 天 / 自然月 / 自然年节奏生成；
 周报支持跨天综合（`prompts/weekly_synthesis.md` + 低信号熔断），且周期报告异常与日报发布隔离，不阻断每日投递；月/年含回归核验。
 日报定位为个人情报站：完整版（本地与管理台 `/report`）保留第一至三节政策/媒体/市场整合、证据方法与附录 D/A/B/C；
-邮件版采用三层漏斗（`今日认知主线` + `一、深度信号` + `二、商业与经济速览` + 噪音折叠计数），含前缀清洗、同题近重复合并、单源多样性上限与发布日期展示，完整证据链与附录按 `report_hash` 写入 SQLite `report_sections` 并归档。
+邮件版采用三层漏斗（`今日认知主线` + `一、深度信号` + `二、商业与经济速览` + 噪音折叠计数），含前缀清洗、同题近重复合并、14 天旧文降权、单源多样性上限、宏观/政策/产业链跨界坑位平衡与发布日期展示，完整证据链与附录按 `report_hash` 写入 SQLite `report_sections` 并归档。
 就绪度（决策级/验证级/观察级）仍确定性计算并门禁附录 D 的关键判断，`existing_purchase` 只算验证级；情报主体未核实不作为投入依据。
-可选扩展源：直连精选 RSS（`radar_fetcher.py`，`direct:<source_id>` 独立限额通道，不与 FreshRSS 互相挤占）、YouTube 访谈字幕（`youtube_source.py`）与公开检索（`web_discovery.py`），
+可选扩展源：直连精选 RSS（`radar_fetcher.py`，`direct:<source_id>` 独立限额通道，168h 回看、4,500 字符正文上限、不与 FreshRSS 互相挤占；FreshRSS 默认受 `OR_FRESHRSS_MAX_AGE_DAYS=14` 时效护栏约束）、YouTube 访谈字幕（`youtube_source.py`）与公开检索（`web_discovery.py`），
 其中 YouTube 与公开检索由 `OR_YOUTUBE_ENABLED` / `OR_DISCOVERY_ENABLED` 控制，默认关闭；只走公开 RSS/API、
 robots 允许的页面与人工/自动字幕，不下载整片、不绕过限制，证据按 E1 上限处理。
 

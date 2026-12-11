@@ -215,6 +215,26 @@ N0–N5 只处理本轮成功分析、且 N1 找到数字候选的文章；上�
   - 真实库只读渲染：基于 `data/opportunity_radar.sqlite3` 执行 `--render-only` 与周报重建，确认邮件 HTML 无 `<style>/<svg>/grid/flex`、无重复前缀、同题已合并、周报恢复 `T1/E2` 与真实开放回归项（由 1,029 误报降至 6 条）。
 - **未验证项（显式说明）**：当前本机分析代理 `127.0.0.1:15721` 未运行，因此**真实调模型分析、直连 RSS 在线抓取与周报 LLM 综合调用**尚未在本次会话实测，待代理启动后运行一次 `--dry-run` / `--period weekly` 验证。
 
+### 2026-12-12 生产首跑复盘、四支柱信源换血与跨界邮件优化
+
+- **2026-12-12 06:00 生产实跑验收（Run 62）**：
+  - `run_id=62` 全链路成功结束（`status=success`、`publication_status=PASS`、`coverage=100%`、`analyzed=54/54`、`errors=0`、`9/9` 管线步骤全部成功），修复并验证了昨日的周报综合（`reports/latest-weekly.txt` 产出 3 条跨信源趋势 + Hype Alert + 下周行动矩阵）、直连 RSS 独立通道（`Lenny's Newsletter` 首日入选邮件）与日报邮件投递（3 收件人）。
+- **基于近 30 天数据库审计发现的 5 项结构性瓶颈与修复**：
+  1. **旧文劫持与直连正文过短**：`config.py`/`cli.py` 新增 `OR_FRESHRSS_MAX_AGE_DAYS`（常规日跑默认 14 天，带 `OR_SAMPLE_SINCE`/`OR_SAMPLE_UNTIL` 确定性采样窗口时自动禁用），避免 FreshRSS 多月前的旧归档改 1 字节就挤占当日 Top 3；`radar_fetcher.py` 将直连 RSS 正文保留上限由 1,200 字符提升至 **4,500 字符**、回看窗口由 72h 扩至 **168h（7 天）**、单轮上限由 15 篇提至 **20 篇**（单源仍限 2 篇）。
+  2. **邮件 AI 单一化与时效降权**（仅呈现层，不改评分权重/证据门槛/发布门禁）：`digest.email_funnel` 与 `render_html._render_html_email` 新增 14 天旧文排序降权、地方空标题公告过滤，并为高相关宏观/政策/产业供应链信号保留最多 2 个速览跨界坑位；同批 54 篇只读重渲染确认 25 天前的 `Ignite 2026` 自动退出深度 Top 3，替换为当日 `AWS Bedrock`，速览区补齐 `FRED Blog` 与 `BEA News` 宏观硬数据。
+  3. **信源四支柱换血（`config/sources.local.csv` 与模板 `config/sources.csv` 同步，共 76 行，本机启用 42 个）**：
+     - 停用 10 个 30 天产出 0 priority / 88%–100% 过滤噪音源（`huggingface-blog`、`us-fed`、`cn-nbs`、`amd-ir`、`hn-show`、`hn-ask`、`openai-community`、`arxiv-cs-ai`、`arxiv-cs-lg`、`us-bls`）；停用 404 的 `latepost-podcast` 与条款灰区的 `economist-finance`。
+     - 修复 2 个 404 直连源：`a16z`（切至 `https://a16z.substack.com/feed`）与 `collab-fund`（切至 `https://feeds.feedburner.com/collabfund`）。
+     - 激活 4 个高信噪比既有源：`openai-news`、`google-ai-blog`、`github-blog`、`ieee-spectrum`；新增 13 个实测 HTTP 200 直连源覆盖四大支柱——**AI/基建/工程**（`cloudflare-blog`、`pragmatic-engineer`、`interconnects`、`thezvi`）、**宏观/资本/产业产能**（`construction-physics`、`noahpinion`、`klement-investing`、`marginal-revolution`、`net-interest`）、**中国与亚洲政策/商业/科技**（`chinatalk`、`pekingnology`、`ruanyifeng`、`scmp-business`）。严格按实测付费墙情况标注 `full_text` 或 `excerpt`。
+  4. **公开检索与 YouTube 通道升级**：`config/discovery_sources.json` 停用冗余的 UK/SG 重复查询，新增 `gnews-ai-commercial`（AI 定价/ARR/企业支出），将 `gnews-gov-cn-policy` 收紧为 `site:www.gov.cn (国务院 OR 发改委 OR 工信部 OR 央行 OR 财政部)` 彻底过滤区县空洞通稿；`config/youtube_sources.json` 停用 `yt-cnbc-makeit`，扩充财经频道关键词修复 `title_keywords` 0/9 命中问题，并新增实测 HTTP 200 的 `yt-yc`、`yt-a16z`、`yt-dwarkesh`。
+  5. **历史停用扩展源审计兼容**：`web_discovery.source_objects` / `youtube_source.source_objects` 支持 `include_disabled=True`，供 `audit._load_sources` 识别已停用但仍留存在历史数据库中的 `search:*` / `yt-*` 来源，保持 `unified_main audit` 0 ERROR。
+- **验证证据（2026-12-12）**：
+  - 全量单元测试：**1155 项通过**（2 项环境跳过，0 失败）。
+  - 注册表与库审计：`source_audit` 76 行 / 42 启用 / **0 errors / 0 warnings**（模板 `config/sources.csv` 76 行 / 0 启用 / 0 errors / 0 warnings）；`unified_main audit` 返回 **`PARTIAL`（0 ERROR）**。
+  - 在线直连 RSS 实测：`radar_fetcher.collect_direct_sources(..., hours_lookback=168)` 实测返回 **169 篇 / 21 个活跃源 / 均长 2,058 字符 / 0 警告 0 404**。
+  - 只读渲染验证：`--render-only` 生成的邮件 HTML（8.2 KB）无 `<style>/<svg>/grid/flex`，已含 `FRED Blog` / `BEA News` / `AWS` 且旧月度 `Ignite` 已退出。
+  - **未验证项（显式说明）**：新增 13 个直连源与调整后的公开检索/YouTube 通道尚未经过真实 LLM 端到端 `--dry-run` 评分测试，待下一次 06:00 计划任务或手动开启代理跑 `--dry-run` 后确认实跑转化率。
+
 ## 5. 当前限制（不掩盖）
 
 1. **事件聚合**：135 events / 135 articles，0 个多文章事件；独立来源佐证 0；转载
