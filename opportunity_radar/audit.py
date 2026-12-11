@@ -49,11 +49,23 @@ def _samples(rows, keys, limit=5):
 def _load_sources(path=None):
     if path:
         return source_policy.load_sources(path)
+    from .config import load_dotenv
+    load_dotenv()
     env = os.getenv('OR_SOURCES_PATH')
     if env:
-        return source_policy.load_sources(env)
-    local = Path('config/sources.local.csv')
-    return source_policy.load_sources(str(local)) if local.exists() else source_policy.load_sources()
+        base = source_policy.load_sources(env)
+    else:
+        local = Path('config/sources.local.csv')
+        base = source_policy.load_sources(str(local)) if local.exists() else source_policy.load_sources()
+    extra = []
+    try:
+        from . import web_discovery, youtube_source
+        extra.extend(youtube_source.source_objects(youtube_source.load_config()))
+        extra.extend(web_discovery.source_objects(web_discovery.load_config()))
+    except Exception:
+        pass
+    seen = {s.source_id for s in base if getattr(s, 'source_id', '')}
+    return base + [s for s in extra if getattr(s, 'source_id', '') not in seen]
 
 
 def _check(check_id, severity, summary, count, samples=(), detail=None):

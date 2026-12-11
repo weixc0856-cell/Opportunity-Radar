@@ -78,10 +78,20 @@ def discover(db_path, limit=None):
                   if c.get('seed_class') == ELIGIBLE_SEED]
     if limit:
         candidates = candidates[:limit]
+    with store.connect() as conn:
+        seeded_articles = {
+            row['target_key'] for row in conn.execute(
+                "SELECT DISTINCT target_key FROM opportunity_links "
+                "WHERE target_kind='article' AND role='seed_signal'"
+            )
+        }
     for candidate in candidates:
         subject_hint, problem, buyer, kind = _hint(candidate)
         if not problem:
             skipped += 1
+            continue
+        if candidate['article_key'] in seeded_articles:
+            existing += 1
             continue
         # A deterministic, seed-scoped subject prevents a generic model phrase from merging
         # unrelated articles into one Opportunity.
@@ -105,6 +115,7 @@ def discover(db_path, limit=None):
                 links=_link_specs(candidate))
             if result.get('created'):
                 created += 1
+                seeded_articles.add(candidate['article_key'])
             else:
                 existing += 1
         except Exception as exc:

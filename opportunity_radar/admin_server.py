@@ -104,7 +104,8 @@ def validate_source_rows(rows):
             details.append({'field': f'sources[{i}].permission_status', 'message': 'enabled sources require permission_status=approved'})
         feed_id = str(row.get('freshrss_feed_id', '')).strip()
         if enabled and not feed_id: details.append({'field': f'sources[{i}].freshrss_feed_id', 'message': 'enabled sources need a FreshRSS Feed ID'})
-        if feed_id and not feed_id.isdigit(): details.append({'field': f'sources[{i}].freshrss_feed_id', 'message': 'FreshRSS Feed ID must be numeric'})
+        if feed_id and not (feed_id.isdigit() or re.fullmatch(r'direct:[A-Za-z0-9._-]{1,80}', feed_id)):
+            details.append({'field': f'sources[{i}].freshrss_feed_id', 'message': 'FreshRSS Feed ID must be numeric or direct:<source_id>'})
     return details
 
 
