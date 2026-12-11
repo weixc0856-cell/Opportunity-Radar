@@ -26,7 +26,8 @@ from .digest import (REASON_LABEL, SOURCE_LABEL, MARKET_LABEL, WEIGHT_LABEL,
                      _clock, _transcript_label, decision_implication, _decision_label, _capability_fit, _stop_condition,
                      _next_step, _risk_rows, _verification_rows, _readiness_counts, _validation_rows,
                      VALIDATION_KIND_LABEL, VALIDATION_RESULT_LABEL,
-                     intelligence_headline, intelligence_note, long_term_themes, INTEL_LEAD_LINES)
+                     intelligence_headline, intelligence_note, long_term_themes, INTEL_LEAD_LINES,
+                     email_funnel, _email_headline)
 from .evidence import STATE_LABEL, STATE_MEANING, EVIDENCE_STATES
 from .intelligence_lines import INTELLIGENCE_LINE_LABEL, summarize
 from .lanes import LANE_LABEL, LANE_PROMISE
@@ -520,102 +521,103 @@ def _em_panel(text_html, background=PANEL, border=RULE, color=INK2):
 
 
 def _render_html_email(items, stats, date_label):
-    """The mailed edition: inline styles and real tables only, no CSS grid/flex and no SVG.
+    """The mailed edition: 3-tier funnel, inline styles and real tables only, no machine logs.
 
     Most mail clients (163/QQ webmail, Outlook, Gmail) strip `<style>` blocks, ignore CSS
-    grid/flex, and drop `<svg>` entirely — the consulting-sheet layout above renders as
-    unlabeled, run-together text there. This edition keeps the same content and section order
-    but rebuilds every layout primitive as a table with inline styles so it survives delivery.
+    grid/flex, and drop `<svg>` entirely. This edition uses inline-styled tables and renders
+    only high-signal T1 actionable cards, T2 one-liners, and a compact T3 folded count.
     """
-    counts = stats.get('counts', {})
-    strong = sum(1 for x in items if _pay_strong(x))
-    shown = _shown(items)
     fetched = stats.get('fetched', stats.get('article_count', 0))
-    analyzed = stats.get('analyzed', stats.get('analyzed_count', 0))
-    skipped = stats.get('skipped', 0)
-    coverage = stats.get('coverage')
+    funnel_data = email_funnel(items)
+    t1, t2 = funnel_data['t1'], funnel_data['t2']
 
-    def section(n, title, en=''):
+    def section(num, title, en=''):
         en_html = f'<span style="font-size:11px;color:{MUTED};font-weight:400;">　{_e(en)}</span>' if en else ''
-        return (f'<div style="margin:34px 0 14px;padding-bottom:8px;border-bottom:2px solid {EM_NAVY};">'
-                f'<span style="font-family:Consolas,monospace;font-size:12px;font-weight:700;color:{EM_ACCENT};margin-right:10px;">{n:02d}</span>'
-                f'<span style="font-size:18px;font-weight:800;color:{INK};">{_e(title)}</span>{en_html}</div>')
+        return (f'<div style="margin:26px 0 12px;padding-bottom:6px;border-bottom:2px solid {EM_NAVY};">'
+                f'<span style="font-family:Consolas,monospace;font-size:12px;font-weight:700;color:{EM_ACCENT};margin-right:8px;">{num}</span>'
+                f'<span style="font-size:16px;font-weight:800;color:{INK};">{_e(title)}</span>{en_html}</div>')
+
+    def link_html(url):
+        href = _safe_href(url)
+        if href:
+            return f' · <a href="{href}" style="color:{EM_ACCENT};text-decoration:none;font-weight:600;">打开原文</a>'
+        if url:
+            return f' · <span style="color:{MUTED};">原文链接不可用</span>'
+        return ''
 
     parts = [
-        f'<div style="background:{EM_NAVY};padding:34px 30px 24px;">'
-        f'<div style="font-size:11px;letter-spacing:.32em;color:{EM_GOLD};font-weight:700;">OPPORTUNITY RADAR · INTELLIGENCE BRIEF</div>'
-        f'<div style="font-size:30px;font-weight:800;color:#ffffff;margin:12px 0 6px;letter-spacing:-.01em;">个人情报简报</div>'
-        f'<div style="font-size:13px;color:#aeb9cc;">政策 · 媒体 · 市场 · 长线关注 ｜ {_e(date_label)}</div>'
-        f'<div style="height:3px;width:64px;background:{EM_GOLD};margin:20px 0 18px;"></div>'
+        f'<div style="background:{EM_NAVY};padding:22px 28px 18px;">'
+        f'<div style="font-size:10.5px;letter-spacing:.28em;color:{EM_GOLD};font-weight:700;">OPPORTUNITY RADAR</div>'
+        f'<div style="font-size:22px;font-weight:800;color:#ffffff;margin:6px 0 4px;letter-spacing:-.01em;">商业、AI 创业与宏观认知内参</div>'
+        f'<div style="font-size:12.5px;color:#aeb9cc;">{_e(date_label)}</div>'
         f'</div>',
+        '<div style="padding:0 28px 24px;">',
     ]
-    meta_rows = [('报告编号', f'OR-{date_label.replace("-", "")}'),
-                 ('数据基础', f'获取 {fetched} · 分析 {analyzed}'),
-                 ('分析覆盖率', '—' if coverage is None else f'{coverage:.0%}'),
-                 ('模型 / 规则', f'{stats.get("model") or "未记录"} · v{stats.get("prompt_version") or "?"} / {stats.get("rules_version", "v2")}')]
-    meta_td = [f'<td width="50%" style="padding:0 30px 12px 30px;">'
-               f'<div style="font-size:10px;color:#8593a8;letter-spacing:.1em;">{_e(k)}</div>'
-               f'<div style="font-size:12.5px;color:#ffffff;margin-top:3px;font-weight:600;">{_e(v)}</div></td>'
-               for k, v in meta_rows]
-    parts.append('<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#1f2430;">'
-                 + ''.join('<tr>' + ''.join(meta_td[i:i + 2]) + '</tr>' for i in (0, 2)) + '</table>')
-    parts.append('<div style="padding:0 30px;">')
 
     if stats.get('sample_mode'):
-        parts.append(f'<div style="background:#fff7ed;border:1px solid #fdba74;color:#7c2d12;padding:12px 14px;'
-                     f'font-size:13px;line-height:1.75;margin-top:20px;"><strong>离线演示数据：</strong>'
-                     '以下内容仅用于展示报告结构，不代表真实来源、用户需求或商业机会。</div>')
+        parts.append(f'<div style="background:#fff7ed;border:1px solid #fdba74;color:#7c2d12;padding:10px 14px;'
+                     f'font-size:12.5px;line-height:1.65;margin-top:16px;"><strong>离线演示数据：</strong>'
+                     '以下内容仅用于展示报告结构，不代表真实来源或真实结论。</div>')
 
-    parts.append(section(1, '执行摘要', 'EXECUTIVE SUMMARY'))
-    parts.append(_intel_lead_block(items, stats))
-
-    parts.append(section(2, '情报整合与长线关注', 'INTEGRATION & LONG-TERM WATCH'))
-    parts.append(f'<div style="font-size:12px;color:{MUTED};margin:0 0 6px;">按情报主线分组。每条为"断言 → 意味着什么 → '
-                 '为什么现在 → 证据与边界 → 建议动作 → 停止条件"的完整判断；未核实不作为投入依据。</div>')
-    parts.append(_integration_block(items))
-
-    parts.append(section(3, '证据与方法', 'BASIS OF PREPARATION'))
     disclosed = disclosure(stats)
     if disclosed:
-        parts.append(f'<div style="background:#fff7ed;border:1px solid #fdba74;color:#7c2d12;padding:12px 14px;'
-                     f'font-size:12.5px;line-height:1.75;margin-top:14px;"><strong>运行完整性：</strong>{_e(disclosed)}</div>')
-    coverage_txt = '—' if coverage is None else f'{coverage:.0%}'
-    readiness = _readiness_counts(items)
-    markets = Counter(_market(x) for x in shown)
-    small = [f'数据基础：获取 {fetched} 篇 · 新增分析 {analyzed} 篇'
-             + (f' · 已有结果跳过 {skipped} 篇' if skipped else '')
-             + f' · 入选 {len(shown)} 条 · 明确付费证据 {strong} 条 · 分析覆盖率 {coverage_txt}。',
-             '证据分层：E0 仅标题/无引文 · E1 摘要已定位出处 · E2 正文或一手原文已核对；引文可定位不等于事实已独立证实。',
-             f'就绪度门：决策级 {readiness["decision"]} · 验证级 {readiness["validation"]} · 观察级 {readiness["monitor"]}。'
-             '决策级须明确预算＋E2＋可定位事实＋买方确认或多来源；观察级不进入判断层。',
-             '来源独立性：' + (' · '.join(f'{MARKET_LABEL.get(k, k)} {v}' for k, v in markets.items()) or '无')
-             + '；单一来源不等于独立佐证，官方口径须与独立媒体/市场反应对照。']
-    line_rows = summarize(items)
-    if line_rows:
-        small.append('主题分类：' + ' · '.join(f'{_em_line_label(k)} {v}' for k, v in line_rows) + '。')
-    lanes = lane_breakdown(items)
-    if lanes:
-        small.append('通道分布：' + ' · '.join(f'{LANE_LABEL[r["lane"]]} {r["items"]}（入选 {r["shown"]}）' for r in lanes) + '。')
-    small.append('局限：本期未做竞品/替代方案对标、市场规模与财务测算；这些是投入决策前必须补齐的外部数据。')
-    small.append(f'版本：模型 {_e(stats.get("model") or "未记录")} · 提示词 v{_e(stats.get("prompt_version") or "未记录")}'
-                 f'（{_e(stats.get("prompt_hash") or "hash未记录")}）· 规则 {_e(stats.get("rules_version", "v2"))}。同输入同输出，记录可追溯。')
-    yt_stats = stats.get('youtube') or {}
-    if yt_stats:
-        small.append(f'YouTube 字幕：候选 {yt_stats.get("candidates", 0)} · 选取 {yt_stats.get("selected", 0)}'
-                     f' · 抓取 {yt_stats.get("fetched", 0)} · 分析 {yt_stats.get("analyzed", 0)}；未核对讲话人，按 E1 上限处理。')
-    disc_stats = stats.get('discovery') or {}
-    if disc_stats:
-        providers = '，'.join(f'{k} {v}' for k, v in (disc_stats.get('providers') or {}).items()) or '无'
-        small.append(f'公开检索：查询 {disc_stats.get("queries", 0)} · 候选 {disc_stats.get("candidates", 0)}'
-                     f' · 入选 {disc_stats.get("selected", 0)} · 来源 {providers}；只用公开 RSS/API 与 robots 允许的页面。')
-    parts.append(_em_small(small))
+        parts.append(f'<div style="background:#fff7ed;border:1px solid #fdba74;color:#7c2d12;padding:10px 14px;'
+                     f'font-size:12.5px;line-height:1.65;margin-top:16px;"><strong>运行完整性：</strong>{_e(disclosed)}</div>')
 
-    parts.append(section(4, '附录 · 本地存档', 'Appendix archived'))
-    parts.append(_em_panel(_e(appendix_note(items, stats))))
+    headline = _email_headline(items, stats, funnel_data)
+    parts.append(
+        f'<div style="margin:20px 0 8px;padding:14px 16px;background:{EM_WASH};border-left:4px solid {EM_GOLD};'
+        f'font-size:14.5px;line-height:1.7;font-weight:600;color:{INK};">'
+        f'<span style="font-size:11px;letter-spacing:.08em;color:{EM_ACCENT};display:block;margin-bottom:4px;font-weight:700;">今日认知主线</span>'
+        f'{_e(headline)}</div>'
+    )
 
-    parts.append(f'<div style="margin-top:32px;padding-top:14px;border-top:1px solid {RULE};font-size:11px;'
-                 f'color:{MUTED};line-height:1.7;">免责声明：本报告为自动化初筛，不构成商业、法律或投资结论。'
-                 '营收、利润、市场规模和法律许可等主张必须核对原始来源及独立证据。</div>')
+    def source_meta_html(item):
+        label = _e(item['source'])
+        if item.get('extra_sources'):
+            label += f'（另见 {_e("、".join(item["extra_sources"][:2]))}）'
+        if item.get('published'):
+            label += f' · {_e(item["published"])}'
+        return label
+
+    if t1:
+        parts.append(section('一', '深度信号', '商业逻辑与认知破壁'))
+        for item in t1:
+            sum_html = (f'<div style="font-size:13.5px;color:{INK2};line-height:1.75;margin:6px 0 8px;">'
+                        f'<strong style="color:{INK};">核心事实：</strong>{_e(item["summary"])}</div>'
+                        if item['summary'] else '')
+            parts.append(
+                f'<div style="padding:14px 0;border-bottom:1px solid {RULE};">'
+                f'<div style="font-size:15.5px;font-weight:800;color:{INK};line-height:1.45;margin-bottom:6px;">'
+                f'{item["kj"]}. [{_e(item["domain"])}] {_e(item["title"])}</div>'
+                f'{sum_html}'
+                f'<div style="font-size:13.5px;color:{INK2};line-height:1.7;background:{EM_WASH};padding:10px 12px;border-radius:4px;">'
+                f'<strong style="color:{INK};">商业与认知启示：</strong>{_e(item["insight"])}</div>'
+                f'<div style="font-size:11.5px;color:{MUTED};margin-top:8px;">来源：{source_meta_html(item)}{link_html(item["url"])}</div>'
+                f'</div>'
+            )
+
+    if t2:
+        parts.append(section('二' if t1 else '一', '商业与经济速览', '30 秒拓宽视野'))
+        rows = []
+        for item in t2:
+            text_html = (f'<strong style="color:{INK};">{_e(item["headline"])}：</strong>{_e(item["signal"])}'
+                         if item['signal'] else f'<strong style="color:{INK};">{_e(item["headline"])}</strong>')
+            rows.append(
+                f'<tr><td style="padding:9px 0;border-bottom:1px solid {RULE};font-size:13.5px;line-height:1.65;color:{INK2};">'
+                f'{text_html} <span style="color:{MUTED};font-size:11.5px;">（{source_meta_html(item)}{link_html(item["url"])}）</span>'
+                f'</td></tr>'
+            )
+        parts.append('<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">'
+                     + ''.join(rows) + '</table>')
+
+    deferred_note = f'（含未纳入分发 {funnel_data["deferred_count"]} 条）' if funnel_data['deferred_count'] else ''
+    parts.append(
+        f'<div style="margin-top:24px;padding-top:12px;border-top:1px solid {RULE};font-size:11.5px;color:{MUTED};line-height:1.65;">'
+        f'本期扫描 {_e(fetched)} 篇信源，精选 {len(t1)} 条深度信号与 {len(t2)} 条行业速览，'
+        f'已自动过滤 {funnel_data["t3_count"]} 篇无实质数据的峰会空谈、统计预告及品牌赞助噪音{deferred_note}；完整证据链已归档至本地数据库，可在管理台“日志与报告”查看。'
+        f'</div>'
+    )
     parts.append('</div>')
 
     body_html = ''.join(parts)
@@ -631,7 +633,6 @@ def _render_html_email(items, stats, date_label):
 
 
 def _em_themes(items):
-    """Long-term themes for the email, each event listed once (under its first mainline)."""
     seen = set()
     out = []
     for t in long_term_themes(items):
@@ -644,7 +645,6 @@ def _em_themes(items):
 
 
 def _em_numbered(items):
-    """Deduped themes in card order, each tagged with a stable KJ number shared by summary and cards."""
     byline = {}
     for t in _em_themes(items):
         byline.setdefault(t['line'], []).append(t)
@@ -657,7 +657,6 @@ def _em_numbered(items):
 
 
 def _intel_lead_block(items, stats):
-    """Consulting executive summary: decision-first governing message, key judgments, decision request."""
     readiness = _readiness_counts(items)
     shown = _shown(items)
     if stats.get('sample_mode'):
@@ -687,10 +686,6 @@ def _intel_lead_block(items, stats):
 
 
 def _integration_block(items):
-    """Per-mainline consulting cards: assertion -> so what -> why now -> evidence -> action -> stop condition.
-
-    Each event appears once (under its first mainline); KJ numbers match the executive summary.
-    """
     ordered = _em_numbered(items)
     if not ordered:
         return _em_panel('本期没有形成可跟踪的政策/产业/市场主题；维持观察。')

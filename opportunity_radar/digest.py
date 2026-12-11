@@ -1,4 +1,5 @@
 import json
+import re
 from collections import Counter
 from datetime import datetime
 from .analytics import funnel,source_breakdown,evidence_breakdown,denominator_note,lane_breakdown
@@ -311,7 +312,7 @@ def _counts(items):
     return {s:sum(1 for x in items if x.get('status')==s) for s in STATUS_LABEL}
 
 def _judgment(a):
-    summary=str(a.get('summary_zh','') or '').strip(); cs=str(a.get('commercial_signal','') or '').strip()
+    summary=strip_field_prefix(a.get('summary_zh','')); cs=strip_field_prefix(a.get('commercial_signal',''))
     return f'{summary} {cs}'.strip() if cs.lower() not in {'','none','unknown','n/a','未知','无'} else summary
 
 def _why(x):
@@ -492,7 +493,7 @@ def _action_title(x):
     An optional `action_title` field (prompt v9) overrides the summary when present.
     """
     a=x.get('analysis') or {}
-    text=_one_line(str(a.get('action_title') or '').strip() or a.get('summary_zh') or x.get('title',''),400)
+    text=_one_line(strip_field_prefix(a.get('action_title')) or strip_field_prefix(a.get('summary_zh')) or x.get('title',''),400)
     if not text: return ''
     for sep in ('。','；'):
         cut=text.find(sep)
@@ -704,7 +705,7 @@ def decision_request(items,stats):
 
 def decision_implication(x):
     """The 'so what for the reader's decision', not a restatement of the article."""
-    custom=str((x.get('analysis') or {}).get('so_what') or '').strip()
+    custom=strip_field_prefix((x.get('analysis') or {}).get('so_what'))
     if custom: return custom
     ready=readiness_of(x)
     if ready=='decision':
@@ -777,7 +778,7 @@ def _key_judgments(items):
             lines.append('  本期没有入选条目，无法形成判断。')
         return lines
     for i,x in enumerate(ranked,1):
-        summary=_one_line((x.get('analysis') or {}).get('summary_zh') or x.get('title',''),160)
+        summary=_one_line(strip_field_prefix((x.get('analysis') or {}).get('summary_zh')) or x.get('title',''),160)
         step,done=_next_step(x)
         lines+=[f'  KJ{i}｜{_action_title(x)}  [{READINESS_LABEL[readiness_of(x)]}]',
                 f'       判断：{summary}',
@@ -976,8 +977,25 @@ def _verified_label(x):
     return '未核实'
 
 
+_FIELD_PREFIX_RE = re.compile(
+    r'^(?:【(?:核心事实|商业与认知启示|商业启示|认知启示|核心洞察|洞察|一句话结论)】\s*)+'
+    r'|^(?:(?:核心事实|商业与认知启示|商业启示|认知启示|核心洞察)\s*[：:]\s*)+'
+)
+
+
+def strip_field_prefix(value):
+    """Remove duplicated field labels that an LLM echoed from prompt instructions."""
+    text = str(value or '').strip()
+    while text:
+        cleaned = _FIELD_PREFIX_RE.sub('', text, count=1).strip()
+        if cleaned == text:
+            break
+        text = cleaned
+    return text
+
+
 def _clean_meta(value):
-    text=str(value or '').strip()
+    text=strip_field_prefix(value)
     return '' if text.lower() in {'unknown','none','n/a','无','未知'} else text
 
 
@@ -998,7 +1016,7 @@ def long_term_themes(items):
                     if acts and isinstance(acts[0],dict) else '维持监测，不启动新动作。')
             stop=kc[0] if kc else (f'一旦确认：{gaps[0].get("missing","")}' if gaps else '')
             themes.append({'line':line,'title':_action_title(x) or _one_line(x.get('title',''),56),
-                           'summary':_one_line(str(a.get('summary_zh') or '').strip(),240),
+                           'summary':_one_line(strip_field_prefix(a.get('summary_zh')),240),
                            'so_what':_clean_meta(a.get('so_what')),'why_now':_clean_meta(a.get('why_now')),
                            'action':action,'stop':stop,'readiness':readiness_of(x),'market':_market(x),
                            'angles':_angles(x),'evidence':_evidence_text(x),
@@ -1234,18 +1252,342 @@ def _methods_lines(items,stats):
         lines.append(f"   公开检索：查询 {disc.get('queries',0)} · 候选 {disc.get('candidates',0)}"
                      f" · 入选 {disc.get('selected',0)} · 页面抓取 {disc.get('page_fetched',0)}"
                      f"（跳过 {disc.get('page_skipped',0)}）· 来源 {providers}。只使用公开 RSS/API 与 robots 允许的页面；标题/摘要可能不完整。")
+    if stats.get('period_report_error'):
+        lines.append(f"   周期报告：生成失败（{stats['period_report_error']}），已保留日报正常发布。")
     return lines
+
+
+_DOMAIN_LINE_LABEL = {
+    POLICY: '政策监管',
+    MACRO: '宏观经济',
+    CORP: '企业动态',
+    INDUSTRY: '行业趋势',
+    NEWS: '国际动态',
+    TECH: '技术与商业',
+}
+
+_CATEGORY_LABEL = {
+    'customer_pain': '用户痛点',
+    'small_business': '独立商业',
+    'market_change': '市场变化',
+    'service_opportunity': '服务机会',
+    'distribution': '分发渠道',
+}
+
+
+def _email_domain_label(x):
+    for line in lines_of(x):
+        if line in _DOMAIN_LINE_LABEL:
+            return _DOMAIN_LINE_LABEL[line]
+    cat = str((x.get('analysis') or {}).get('category') or '').strip()
+    return _CATEGORY_LABEL.get(cat, '综合信号')
+
+
+_NOISE_PHRASES = (
+    '纯公告无数据', '纯发布公告', '无实质技术或产业增量', '无实质数据与商业增量',
+    '无任何指标数值', '未披露技术细节与金额', '没有具体方案，也没有数据',
+    '没有方案、数据或产品变化', '没有任何数据与方案',
+)
+_PREVIEW_DOMAINS = ('ons.gov.uk', 'census.gov')
+_NARROW_FORUM_SOURCES = ('salome forum', 'paraview forum', 'simscale forum', 'precice forum')
+
+
+def _is_email_noise(x):
+    a = x.get('analysis') or {}
+    blob = ' '.join(str(a.get(k) or '') for k in ('so_what', 'summary_zh', 'action_title'))
+    if any(phrase in blob for phrase in _NOISE_PHRASES):
+        return True
+    rel = str(a.get('relevance') or '').strip().lower()
+    if rel == 'none':
+        return True
+    url = str(x.get('url') or '').lower()
+    if any(dom in url for dom in _PREVIEW_DOMAINS) and not (a.get('claims') or []):
+        return True
+    return False
+
+
+_STOP_WORDS = frozenset({
+    'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'over', 'are', 'its', 'has',
+    'have', 'was', 'were', 'been', 'new', 'how', 'why', 'what', 'who', 'can', 'will', 'not',
+    'but', 'after', 'about', 'more', 'says', 'said', 'their', 'they', 'our', 'your', 'out',
+    'now', 'first', 'most', 'all', 'one', 'two', 'using', 'via', 'than', 'when', 'where',
+    'here', 'there', 'may', 'could', 'would', 'should', 'under', 'amid', 'news', 'blog',
+})
+
+
+def _story_signature(x):
+    a = x.get('analysis') or {}
+    text = f"{x.get('title') or ''} {a.get('action_title') or ''}"
+    en = {w for w in re.findall(r'[a-z][a-z0-9]{2,}', text.lower()) if w not in _STOP_WORDS}
+    cjk_chunks = re.findall(r'[\u4e00-\u9fff]{2,}', text)
+    cjk = {chunk[i:i + 2] for chunk in cjk_chunks for i in range(len(chunk) - 1)}
+    return en, cjk
+
+
+def _same_story(sig_a, sig_b):
+    en_a, cjk_a = sig_a
+    en_b, cjk_b = sig_b
+    if en_a and en_b:
+        inter = len(en_a & en_b)
+        union = len(en_a | en_b)
+        if inter >= 3 and (inter / union) >= 0.35:
+            return True
+    if cjk_a and cjk_b:
+        inter = len(cjk_a & cjk_b)
+        union = len(cjk_a | cjk_b)
+        if inter >= 5 and (inter / union) >= 0.35:
+            return True
+    return False
+
+
+def _pub_date_label(x):
+    raw = str(x.get('published') or '').strip()
+    m = re.match(r'^(\d{4}-\d{2}-\d{2})', raw)
+    return m.group(1) if m else ''
+
+
+def _dedupe_email_candidates(ranked):
+    """Collapse near-duplicate coverage of the same story so one event does not take two email slots."""
+    kept = []
+    sigs = []
+    extras = []
+    merged_count = 0
+    for x in ranked:
+        sig = _story_signature(x)
+        matched = None
+        for idx, existing_sig in enumerate(sigs):
+            if _same_story(sig, existing_sig):
+                matched = idx
+                break
+        if matched is not None:
+            merged_count += 1
+            src = str(x.get('source_name') or '').strip()
+            rep_src = str(kept[matched].get('source_name') or '').strip()
+            if src and src != rep_src and src not in extras[matched]:
+                extras[matched].append(src)
+        else:
+            kept.append(x)
+            sigs.append(sig)
+            extras.append([])
+    return kept, extras, merged_count
+
+
+def _is_narrow_engineering(x):
+    src = str(x.get('source_name') or '').strip().lower()
+    return any(s in src for s in _NARROW_FORUM_SOURCES)
+
+
+def _t1_insight(x):
+    a = x.get('analysis') or {}
+    so_what = _clean_meta(a.get('so_what'))
+    if so_what:
+        return so_what
+    comm = _clean_meta(a.get('commercial_signal'))
+    return comm or _implication(x)
+
+
+def _t2_brief_line(x):
+    a = x.get('analysis') or {}
+    headline = str(_clean_meta(a.get('action_title')) or x.get('title') or '').strip()
+    signal = str(
+        _clean_meta(a.get('so_what'))
+        or _clean_meta(a.get('summary_zh'))
+        or _clean_meta(a.get('commercial_signal'))
+    ).strip()
+    if not signal or signal == headline:
+        return headline, ''
+    return headline, signal
+
+
+def _funnel_rank_key(x):
+    a = x.get('analysis') or {}
+    rel_rank = {'core': 0, 'adjacent': 1, 'peripheral': 2, 'none': 3}.get(
+        str(a.get('relevance') or '').strip().lower(), 2
+    )
+    readiness_rank = {'decision': 0, 'validation': 1, 'monitor': 2}.get(readiness_of(x), 2)
+    narrow_penalty = 1 if _is_narrow_engineering(x) else 0
+    return (
+        narrow_penalty,
+        rel_rank,
+        readiness_rank,
+        0 if x.get('status') == 'priority' else 1,
+        -x.get('score', 0),
+        x.get('title', ''),
+    )
+
+
+def email_funnel(items, t1_limit=3, t2_limit=5, max_per_source=2):
+    """Three-tier funnel for the email edition: AI/business/macro first, zero empty-talk noise."""
+    shown = _shown(items)
+    reps, _siblings = group_by_event(shown)
+    ranked = sorted(reps, key=_funnel_rank_key)
+    deduped, extra_sources_list, merged_count = _dedupe_email_candidates(ranked)
+    t1_raw, t2_raw = [], []
+    source_counts = {}
+    deferred_by_diversity = []
+    dropped_from_shown = merged_count
+    for x, extra_srcs in zip(deduped, extra_sources_list):
+        if _is_email_noise(x):
+            dropped_from_shown += 1
+            continue
+        src_key = str(x.get('source_name') or '').strip().lower()
+        if max_per_source and src_key and source_counts.get(src_key, 0) >= max_per_source:
+            deferred_by_diversity.append((x, extra_srcs))
+            continue
+        is_t1 = (not _is_narrow_engineering(x)) and (
+            readiness_of(x) in ('decision', 'validation') or x.get('status') == 'priority'
+        )
+        if is_t1 and len(t1_raw) < t1_limit:
+            t1_raw.append((x, extra_srcs))
+            if src_key:
+                source_counts[src_key] = source_counts.get(src_key, 0) + 1
+        elif len(t2_raw) < t2_limit:
+            t2_raw.append((x, extra_srcs))
+            if src_key:
+                source_counts[src_key] = source_counts.get(src_key, 0) + 1
+        else:
+            dropped_from_shown += 1
+    # Backfill remaining slots only if cross-source candidates were insufficient.
+    for x, extra_srcs in deferred_by_diversity:
+        is_t1 = (not _is_narrow_engineering(x)) and (
+            readiness_of(x) in ('decision', 'validation') or x.get('status') == 'priority'
+        )
+        if is_t1 and len(t1_raw) < t1_limit:
+            t1_raw.append((x, extra_srcs))
+        elif len(t2_raw) < t2_limit:
+            t2_raw.append((x, extra_srcs))
+        else:
+            dropped_from_shown += 1
+
+    t1 = []
+    for idx, (x, extra_srcs) in enumerate(t1_raw, 1):
+        a = x.get('analysis') or {}
+        title = str(_clean_meta(a.get('action_title')) or x.get('title') or '').strip()
+        summary = str(_clean_meta(a.get('summary_zh')) or '').strip()
+        if summary == title:
+            summary = ''
+        t1.append({
+            'kj': idx,
+            'domain': _email_domain_label(x),
+            'title': title,
+            'summary': summary,
+            'insight': _t1_insight(x),
+            'readiness': readiness_of(x),
+            'source': x.get('source_name', 'Unknown'),
+            'extra_sources': extra_srcs,
+            'published': _pub_date_label(x),
+            'url': x.get('url', ''),
+            'score': x.get('score', 0),
+        })
+
+    t2 = []
+    for x, extra_srcs in t2_raw:
+        headline, signal = _t2_brief_line(x)
+        t2.append({
+            'domain': _email_domain_label(x),
+            'headline': headline,
+            'signal': signal,
+            'source': x.get('source_name', 'Unknown'),
+            'extra_sources': extra_srcs,
+            'published': _pub_date_label(x),
+            'url': x.get('url', ''),
+            'score': x.get('score', 0),
+        })
+
+    deferred = _deferred(items)
+    filtered = [x for x in items if x.get('status') == 'filtered']
+    t3_count = len(filtered) + len(deferred) + dropped_from_shown
+    return {
+        't1': t1,
+        't2': t2,
+        't3_count': t3_count,
+        'deferred_count': len(deferred),
+        'filtered_count': len(filtered),
+    }
+
+
+def _email_headline(items, stats, funnel_data):
+    if stats.get('sample_mode'):
+        return '本页仅展示报告结构与三层漏斗流程，不形成真实判断。'
+    fetched = stats.get('fetched', stats.get('article_count', 0))
+    analyzed = stats.get('analyzed', stats.get('analyzed_count', 0))
+    failed = stats.get('failed', stats.get('error_count', 0))
+    if not fetched:
+        return '本轮未获取到新内容，暂无新信号。'
+    if analyzed == 0 and failed > 0:
+        return '本轮分析未完成，请检查模型服务或运行日志。'
+    t1, t2 = funnel_data['t1'], funnel_data['t2']
+    carried = (analyzed == 0 and stats.get('skipped', 0) > 0)
+    prefix = '本轮无新增分析，沿用最新结果；' if carried else ''
+    if t1:
+        titles = '；'.join(x['title'].rstrip('。；！？;.') for x in t1[:2])
+        tail = f'（另附 {len(t2)} 条商业与经济速览）。' if t2 else '。'
+        return f'{prefix}今日焦点：{titles}{tail}'
+    if t2:
+        return f'{prefix}今日无深度拆解条目，精选 {len(t2)} 条商业与经济信号。'
+    if funnel_data['deferred_count']:
+        return f'本期有 {funnel_data["deferred_count"]} 条高分线索因来源单期配额未纳入邮件分发，可在本地管理台查看。'
+    return '今日信源无值得展开的商业、AI 或宏观增量信号。'
+
+
+def _format_email_source(item):
+    parts = [item['source']]
+    if item.get('extra_sources'):
+        parts[0] += f"（另见 {'、'.join(item['extra_sources'][:2])}）"
+    if item.get('published'):
+        parts.append(item['published'])
+    if item.get('url'):
+        parts.append(item['url'])
+    return ' · '.join(parts)
+
+
+def _render_email_digest(items, stats, date_label):
+    subject = f'Opportunity Radar｜个人情报简报｜{date_label}'
+    fetched = stats.get('fetched', stats.get('article_count', 0))
+    funnel_data = email_funnel(items)
+    t1, t2 = funnel_data['t1'], funnel_data['t2']
+    lines = [f'OPPORTUNITY RADAR · {date_label}', '=' * 64]
+    if stats.get('sample_mode'):
+        lines += ['', '【演示数据声明】以下内容为离线样例，仅用于展示版式与流程，不代表真实来源或真实结论。']
+    disclosed = disclosure(stats)
+    if disclosed:
+        lines += ['', f'【运行完整性提醒】{disclosed}']
+    lines += ['', f'今日认知主线：{_email_headline(items, stats, funnel_data)}']
+
+    if t1:
+        lines += ['', '一、 深度信号（商业逻辑与认知破壁）']
+        for item in t1:
+            lines.append(f"  {item['kj']}. [{item['domain']}] {item['title']}")
+            if item['summary']:
+                lines.append(f"     核心事实：{item['summary']}")
+            lines.append(f"     商业与认知启示：{item['insight']}（{_format_email_source(item)}）")
+
+    if t2:
+        lines += ['', '二、 商业与经济速览（30 秒拓宽视野）']
+        for item in t2:
+            loc = _format_email_source(item)
+            if item['signal']:
+                lines.append(f"  · {item['headline']}：{item['signal']}（{loc}）")
+            else:
+                lines.append(f"  · {item['headline']}（{loc}）")
+
+    deferred_note = f"（含未纳入分发 {funnel_data['deferred_count']} 条）" if funnel_data['deferred_count'] else ''
+    lines += [
+        '',
+        f"注：本期扫描 {fetched} 篇信源，精选 {len(t1)} 条深度信号与 {len(t2)} 条行业速览，已自动过滤 {funnel_data['t3_count']} 篇无实质数据的峰会空谈、统计预告及品牌赞助噪音{deferred_note}；完整证据链已归档至本地数据库。",
+    ]
+    return subject, '\n'.join(lines)
 
 
 def render_digest(items,stats,date_label=None,include_appendix=True):
     """Consulting-format brief: answer first, then the few judgments that carry it.
 
-    Structure follows the pyramid principle used by MBB/Big Four briefs: a governing
-    message, 3-5 key judgments with evidence and implication, an action table, the
-    hypotheses still open, what would falsify them, a watch list, and a basis-of-preparation
-    block. The evidence cards move to the appendix so the body stays readable.
+    The email edition (`include_appendix=False`) uses the 3-tier funnel (`email_funnel`)
+    and strips machine audit logs; the full edition keeps all appendices for local audit.
     """
     date_label=date_label or datetime.now().astimezone().strftime('%Y-%m-%d')
+    if not include_appendix:
+        return _render_email_digest(items, stats, date_label)
     subject=f'Opportunity Radar｜个人情报简报｜{date_label}'
     fetched=stats.get('fetched',stats.get('article_count',0)); new=stats.get('new',0)
     queued=stats.get('queued',stats.get('analyzed_count',0)); analyzed=stats.get('analyzed',stats.get('analyzed_count',0))
@@ -1281,10 +1623,6 @@ def render_digest(items,stats,date_label=None,include_appendix=True):
 
     lines += ['','三、证据与方法（Basis of preparation）']
     lines += _methods_lines(items,stats)
-
-    if not include_appendix:
-        lines += ['','附：完整附录已存档，不随邮件发送','   '+appendix_note(items,stats)]
-        return subject,'\n'.join(lines)
 
     lines += ['','四、附录 D · 机会与验证（下游：投资/创业，经核实后使用）']
     lines += _opportunity_lines(items,stats)

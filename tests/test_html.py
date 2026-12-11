@@ -50,10 +50,10 @@ class ConflictBlockTests(unittest.TestCase):
 class EmailEditionTests(unittest.TestCase):
  def test_email_edition_has_no_appendix_cards(self):
   html=render_html([item()],stats(),'2026-10-20',include_appendix=False)
-  self.assertIn('执行摘要',html)
+  self.assertIn('今日认知主线',html)
   self.assertNotIn('附录 A · 条目明细',html)
   self.assertNotIn('class="card"',html)
-  self.assertIn('完整附录',html)
+  self.assertIn('本地数据库',html)
  def test_full_edition_keeps_appendices(self):
   html=render_html([item()],stats(),'2026-10-20')
   self.assertIn('附录 A · 条目明细',html)
@@ -88,10 +88,9 @@ class EmailClientCompatibilityTests(unittest.TestCase):
   html=render_html([rich_item()],stats(fetched=1,analyzed=1),'2026-10-20')
   self.assertIn('<svg',html)
  def test_lane_labels_are_not_truncated_mid_word(self):
-  for include_appendix in (True,False):
-   html=render_html([rich_item()],stats(fetched=1,analyzed=1),'2026-10-20',include_appendix=include_appendix)
-   self.assertIn('客户痛点与商业机会',html)
-   self.assertNotIn('客户痛点与商业机<',html)
+  html=render_html([rich_item()],stats(fetched=1,analyzed=1),'2026-10-20',include_appendix=True)
+  self.assertIn('客户痛点与商业机会',html)
+  self.assertNotIn('客户痛点与商业机<',html)
  def test_watch_list_trigger_is_a_condition_not_an_action(self):
   from opportunity_radar.digest import _watch_rows
   it=rich_item('watch','watched candidate')
@@ -109,32 +108,32 @@ def themed_item(lines='international_news',title='themed candidate',url='https:/
 
 
 class EmailPlainLanguageTests(unittest.TestCase):
- """The mailed edition speaks everyday Chinese, not internal pipeline vocabulary."""
+ """The mailed edition uses a 3-tier funnel without machine logs or bureaucratic boilerplate."""
  def _html(self,items,**kw):
   return render_html(items,stats(fetched=max(1,len(items)),analyzed=max(1,len(items)),**kw),'2026-11-22',include_appendix=False)
- def test_no_internal_jargon_leaks_into_the_email(self):
-  html=self._html([themed_item()])
-  for jargon in ('Angle','长线触发','来源声明','(undeclared)','决策就绪度','处理漏斗'):
-   self.assertNotIn(jargon,html)
- def test_evidence_and_pyramid_wording(self):
-  it=themed_item(); it['analysis']['so_what']='这意味着测试影响。'
-  html=self._html([it])
-  self.assertIn('摘要已定位出处',html)
-  self.assertIn('意味着什么',html);self.assertIn('建议动作',html);self.assertIn('停止条件',html)
-  self.assertIn('单一来源，待独立对照',html)
- def test_methodology_is_plain_and_keeps_coverage(self):
-  html=self._html([themed_item()])
-  self.assertIn('就绪度门',html);self.assertIn('数据基础',html);self.assertIn('覆盖率',html)
+ def test_no_internal_jargon_or_machine_logs_in_email(self):
+  html=self._html([themed_item()],model='claude-sonnet-5',prompt_version='10',prompt_hash='1c30b7f029d4',
+                  youtube={'candidates':9,'selected':0,'fetched':0,'analyzed':0})
+  for noise in ('Angle','长线触发','来源声明','(undeclared)','决策就绪度','处理漏斗',
+                '1c30b7f029d4','YouTube 字幕','停止条件','报告编号'):
+   self.assertNotIn(noise,html)
+ def test_t1_and_t2_funnel_separation(self):
+  t1=rich_item('priority',title='VTKHDF 缺标准示例'); t1['analysis']['so_what']='可做开源转换脚本或技术教程。'
+  t2=item('watch',60,title='沃尔玛接入 Muse'); t2['analysis']={'action_title':'沃尔玛接入 Muse','so_what':'巨头试水 AI 导购闭环。','relevance':'adjacent','actionability':'monitor'}
+  html=self._html([t2,t1])
+  self.assertIn('深度信号',html); self.assertIn('商业与认知启示：',html)
+  self.assertIn('可做开源转换脚本或技术教程。',html)
+  self.assertIn('商业与经济速览',html); self.assertIn('巨头试水 AI 导购闭环。',html)
  def test_undeclared_line_is_labelled_in_chinese(self):
   html=self._html([rich_item('watch')])
-  self.assertIn('未分类',html);self.assertNotIn('(undeclared)',html)
+  self.assertIn('今日认知主线',html);self.assertNotIn('(undeclared)',html)
  def test_event_in_two_mainlines_is_listed_once(self):
   it=themed_item(lines='international_news,technology_research',title='shared event',url='https://example.invalid/shared')
   it['analysis']['action_title']='shared event'
   it['analysis']['summary_zh']='一段与标题不同的摘要'
   html=self._html([it])
-  sec2=html.split('情报整合与长线关注')[1].split('证据与方法')[0]
-  self.assertEqual(sec2.count('shared event'),1)
+  sec=html.split('深度信号')[1]
+  self.assertEqual(sec.count('shared event'),1)
  def test_email_container_is_fluid_up_to_640(self):
   html=self._html([themed_item()])
   self.assertIn('max-width:640px',html);self.assertIn('width:100%',html)

@@ -365,3 +365,23 @@ class CostOptimizationTests(unittest.TestCase):
         self.assertNotIn('Unsubscribe', seen['payload']['summary'])
         self.assertGreater(a.last_trim['lines_removed'], 0)
 
+    def test_string_backoff_is_parsed_not_iterated_by_character(self):
+        a = LocalAnalyzer('http://127.0.0.1:1/v1', 'm', backoff='2,5,10')
+        self.assertEqual(a.backoff, (2.0, 5.0, 10.0))
+
+    def test_weekly_llm_caller_accepts_string_backoff_setting(self):
+        from opportunity_radar.cli import _weekly_llm_caller
+        from opportunity_radar.config import Settings
+        s = Settings(
+            freshrss_base_url='http://127.0.0.1:8088', freshrss_username='u', freshrss_api_key='k',
+            llm_base_url='http://127.0.0.1:1/v1', llm_model='m', llm_api_key='',
+            llm_timeout=30, llm_max_tokens=1200,
+            smtp_host='', smtp_port=587, smtp_username='', smtp_password='',
+            email_from='', email_to='', smtp_starttls=True,
+            max_articles=10, request_timeout=10, db_path='db', log_path='log', report_dir='rep',
+            llm_retry_backoff='2,5,10',
+        )
+        caller = _weekly_llm_caller(s)
+        self.assertTrue(callable(caller))
+
+

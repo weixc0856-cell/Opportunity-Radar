@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import html
 import json
+import os
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .digest import strip_field_prefix, _is_email_noise, _is_narrow_engineering, _story_signature, _same_story
 from .intelligence_lines import INTELLIGENCE_LINE_LABEL, INTELLIGENCE_LINES
 
 PERIODS = ('weekly', 'monthly', 'yearly')
@@ -56,7 +59,8 @@ def _iso(value):
     return value.isoformat()
 
 
-def build(db_path, period='weekly', end=None, economic_db=DEFAULT_ECONOMIC_DB, sources=None):
+def build(db_path, period='weekly', end=None, economic_db=DEFAULT_ECONOMIC_DB, sources=None,
+          llm_call=None, min_signal_threshold=8):
     if period not in PERIODS:
         raise ValueError(f'unknown period: {period!r}')
     start, end = _window(period, end)
@@ -129,6 +133,10 @@ def build(db_path, period='weekly', end=None, economic_db=DEFAULT_ECONOMIC_DB, s
         if gaps['claims_without_evidence'] or gaps['analysis_failures']:
             governing += (f" 缺口：无证据主张 {gaps['claims_without_evidence']} · "
                           f"分析失败 {gaps['analysis_failures']}，不作已核实结论。")
+        weekly_items = weekly_high_signal_items(conn, start_s, end_s) if period == 'weekly' else []
+        synthesis = (synthesize_weekly(weekly_items, start_s, end_s, llm_call=llm_call,
+                                       min_signal_threshold=min_signal_threshold)
+                     if period == 'weekly' else None)
         return {
             'period': period, 'label': LABEL[period],
             'window': {'start': start_s, 'end': end_s},
@@ -138,6 +146,7 @@ def build(db_path, period='weekly', end=None, economic_db=DEFAULT_ECONOMIC_DB, s
             'evidences': len(evidences), 'source_families': families,
             'conflicts': conflicts, 'opportunities': opportunities,
             'economic': economic[:50],
+            'weekly_items': weekly_items, 'synthesis': synthesis,
             'governing': governing, 'regression': regression,
             'by_line': by_line, 'by_angle': by_angle, 'gaps': gaps, 'versions': versions,
             'denominator': f"口径：本窗口进入统计的主张 {len(claims)} 条；无证据与失败单列，不计入已核实。",
@@ -147,6 +156,134 @@ def build(db_path, period='weekly', end=None, economic_db=DEFAULT_ECONOMIC_DB, s
         }
     finally:
         conn.close()
+
+
+WEEKLY_PROMPT_PATH = Path(__file__).resolve().parent.parent / 'prompts' / 'weekly_synthesis.md'
+
+
+def load_weekly_prompt(path=None):
+    p = Path(path or WEEKLY_PROMPT_PATH)
+    if not p.exists():
+        return ''
+    lines = p.read_text(encoding='utf-8').splitlines()
+    if lines and lines[0].strip().upper().startswith('VERSION:'):
+        lines = lines[1:]
+    return '\n'.join(lines).strip()
+
+
+def weekly_high_signal_items(conn, start_s, end_s, limit=40, max_per_source=5):
+    """Fetch T1 (priority) and T2 (watch) items from the past week, excluding filtered/noise items."""
+    if not (_table(conn, 'analyses') and _table(conn, 'articles')):
+        return []
+    fetch_limit = max(int(limit) * 5, 100)
+    rows = conn.execute(
+        '''SELECT a.article_key, a.title, a.url, a.source_name, a.published,
+                  an.status, an.score, an.result_json, an.analyzed_at
+           FROM analyses an
+           JOIN articles a USING(article_key)
+           WHERE COALESCE(a.published, an.analyzed_at) >= ?
+             AND COALESCE(a.published, an.analyzed_at) < ?
+           ORDER BY an.score DESC,
+                    COALESCE(a.published, an.analyzed_at) DESC
+           LIMIT ?''',
+        (start_s, end_s, fetch_limit),
+    ).fetchall()
+    candidates = []
+    for row in rows:
+        try:
+            payload = json.loads(row['result_json'] or '{}')
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        analysis = payload.get('analysis') if isinstance(payload.get('analysis'), dict) else payload
+        scoring = payload.get('scoring') if isinstance(payload.get('scoring'), dict) else {}
+        status = str(scoring.get('status') or payload.get('status') or row['status'] or '').strip().lower()
+        if status == 'filtered':
+            continue
+        item_like = {
+            'title': str(row['title'] or ''),
+            'url': str(row['url'] or ''),
+            'source_name': str(row['source_name'] or ''),
+            'analysis': analysis,
+        }
+        if _is_email_noise(item_like):
+            continue
+        ev_rank = str(scoring.get('evidence_rank') or '').strip().upper()
+        if ev_rank in {'E0', 'E1', 'E2'}:
+            ev_label = ev_rank
+        else:
+            ev = str(scoring.get('evidence_level') or payload.get('evidence_level') or '').lower()
+            ev_label = {'full_text': 'E2', 'summary': 'E1'}.get(ev, 'E0')
+        rel = str(analysis.get('relevance') or '').strip().lower()
+        rel_rank = {'core': 0, 'adjacent': 1, 'peripheral': 2, 'none': 3}.get(rel, 2)
+        narrow_penalty = 1 if _is_narrow_engineering(item_like) else 0
+        tier_rank = 0 if status == 'priority' else 1
+        date_val = str(row['published'] or row['analyzed_at'] or '')[:10]
+        title = strip_field_prefix(analysis.get('action_title') or row['title'] or '')
+        core_fact = strip_field_prefix(analysis.get('summary_zh') or analysis.get('so_what') or row['title'] or '')
+        so_what = strip_field_prefix(analysis.get('so_what') or '')
+        candidates.append((
+            (narrow_penalty, tier_rank, rel_rank, -(row['score'] or 0), date_val),
+            item_like,
+            {
+                'date': date_val,
+                'tier': 'T1' if status == 'priority' else 'T2',
+                'title': title,
+                'core_fact': core_fact,
+                'so_what': so_what,
+                'evidence_level': ev_label,
+                'source': str(row['source_name'] or ''),
+                'raw_url': str(row['url'] or ''),
+            },
+        ))
+    candidates.sort(key=lambda c: c[0])
+    out = []
+    sigs = []
+    source_counts = {}
+    for _rank_key, item_like, rec in candidates:
+        src = rec['source']
+        if max_per_source and source_counts.get(src, 0) >= max_per_source:
+            continue
+        sig = _story_signature(item_like)
+        if any(_same_story(sig, existing) for existing in sigs):
+            continue
+        sigs.append(sig)
+        source_counts[src] = source_counts.get(src, 0) + 1
+        out.append(rec)
+        if len(out) >= int(limit):
+            break
+    return out
+
+
+def _strip_markdown_fences(text):
+    s = str(text or '').strip()
+    m = re.match(r'^```(?:markdown|md)?\s*\n(.*?)\n```\s*$', s, flags=re.DOTALL | re.IGNORECASE)
+    return m.group(1).strip() if m else s
+
+
+def synthesize_weekly(items, start_s, end_s, llm_call=None, min_signal_threshold=8):
+    """Cross-day weekly synthesis with an automatic quiet-week circuit breaker."""
+    total = len(items)
+    if total < min_signal_threshold:
+        quiet_md = (
+            f"# OPPORTUNITY RADAR · WEEKLY SYNTHESIS\n"
+            f"**周期：** {start_s[:10]} 至 {end_s[:10]} ｜ **分析样本：** 本周高信噪比线索 {total} 条\n\n"
+            f"> **本周安静信号：** 本周累计高价值（T1/T2）线索仅 {total} 条（低于阈值 {min_signal_threshold} 条）。"
+            f"行业无显著结构性变化，建议专注既定研发与创作计划，无需额外开拓新方向。\n"
+        )
+        return {'status': 'quiet', 'count': total, 'threshold': min_signal_threshold, 'markdown': quiet_md}
+    if llm_call is None:
+        return {'status': 'skipped_no_llm', 'count': total, 'threshold': min_signal_threshold, 'markdown': ''}
+    system_prompt = load_weekly_prompt()
+    payload = json.dumps({
+        'start_date': start_s[:10],
+        'end_date': end_s[:10],
+        'total_weekly_count': total,
+        'items': items,
+    }, ensure_ascii=False, indent=2)
+    markdown = _strip_markdown_fences(llm_call(system_prompt, payload))
+    return {'status': 'synthesized', 'count': total, 'threshold': min_signal_threshold, 'markdown': markdown}
 
 
 def _table(conn, name):
@@ -250,10 +387,15 @@ def _regression(conn, start_s, end_s, source_map, article_source):
             'FROM claim_evidence ce LEFT JOIN evidences v USING(evidence_id) '
             'WHERE ce.claim_id=? AND ce.created_at>=? AND ce.created_at<?',
             (cid, start_s, end_s))] if _table(conn, 'claim_evidence') else []
-        restated = [dict(r) for r in conn.execute(
-            'SELECT claim_id, value_num, verification_state, article_key FROM claims '
-            'WHERE subject=? AND predicate=? AND claim_id<>? AND created_at>=? AND created_at<?',
-            (claim['subject'], claim['predicate'], cid, start_s, end_s))]
+        # Generic skeleton 'assertion' predicates from unrelated articles are not restatements.
+        pred_norm = str(claim['predicate'] or '').strip().lower()
+        if pred_norm and pred_norm != 'assertion':
+            restated = [dict(r) for r in conn.execute(
+                'SELECT claim_id, value_num, verification_state, article_key FROM claims '
+                'WHERE subject=? AND predicate=? AND claim_id<>? AND created_at>=? AND created_at<?',
+                (claim['subject'], claim['predicate'], cid, start_s, end_s))]
+        else:
+            restated = []
         families = {r['source_family'] for r in conn.execute(
             'SELECT v.source_family FROM claim_evidence ce JOIN evidences v USING(evidence_id) '
             'WHERE ce.claim_id=?', (cid,)) if r['source_family']}
@@ -287,6 +429,13 @@ def _regression(conn, start_s, end_s, source_map, article_source):
         rows.append({'claim_id': cid, 'subject': claim['subject'], 'predicate': claim['predicate'],
                      'line': _lines_of(meta)[0], 'classification': klass,
                      'families': len(families), 'basis': basis[:3]})
+    _class_rank = {'contradicted': 0, 'confirmed': 1, 'open': 2, 'insufficient': 3}
+    rows.sort(key=lambda r: (
+        _class_rank.get(r['classification'], 9),
+        1 if str(r.get('predicate') or '').strip().lower() == 'assertion' else 0,
+        -r.get('families', 0),
+        r.get('claim_id', ''),
+    ))
     return {'baseline_count': len(baseline), 'counts': counts, 'rows': rows}
 
 
@@ -335,9 +484,56 @@ def _gaps(conn, claims, start_s, end_s):
             'publication_status': run['publication_status'] if run else None}
 
 
+def _dedupe_opportunities(items):
+    seen = {}
+    ordered = []
+    for item in items or []:
+        title = str(item.get('title') or item.get('opportunity_id') or '').strip()
+        key = ' '.join(title.lower().split())
+        if key in seen:
+            seen[key]['_dup_count'] += 1
+            if float(item.get('confidence') or 0) > float(seen[key].get('confidence') or 0):
+                seen[key]['confidence'] = item.get('confidence')
+            continue
+        copy = dict(item)
+        copy['_dup_count'] = 1
+        seen[key] = copy
+        ordered.append(copy)
+    return ordered
+
+
+def _fmt_econ_value(value):
+    if value is None:
+        return '—'
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if abs(num) >= 100 or num == int(num):
+        return f'{num:.2f}'
+    return f'{num:.2f}' if abs(num) >= 0.05 else f'{num:.4f}'
+
+
+def _fmt_coverage(cov):
+    if cov is None:
+        return '未记录'
+    try:
+        return f'{float(cov):.0%}'
+    except (TypeError, ValueError):
+        return str(cov)
+
+
+def _fmt_gate(status):
+    return str(status) if status else '未记录'
+
+
 def render_text(report):
-    lines = [f"Opportunity Radar · {report['label']}",
-             f"窗口：{report['window']['start'][:10]} → {report['window']['end'][:10]}", '']
+    synthesis = (report.get('synthesis') or {}).get('markdown') or ''
+    lines = []
+    if synthesis:
+        lines.extend([synthesis.rstrip(), '', '=' * 64, ''])
+    lines.extend([f"Opportunity Radar · {report['label']}",
+                  f"窗口：{report['window']['start'][:10]} → {report['window']['end'][:10]}", ''])
     if report.get('governing'):
         lines.append(report['governing'])
         lines.append('')
@@ -361,18 +557,21 @@ def render_text(report):
                      f" · 首次 {str(event['first_seen_at'])[:10]}")
     lines.append('')
     lines.append('## 机会')
-    if not report['opportunities']:
+    deduped_opps = _dedupe_opportunities(report['opportunities'])
+    if not deduped_opps:
         lines.append('本窗口没有新建 Opportunity。')
-    for item in report['opportunities'][:30]:
-        lines.append(f"- [{item['validation_state']}] {item['title'] or item['opportunity_id']}"
-                     f" · 置信度 {item['confidence']:.2f}")
+    for item in deduped_opps[:30]:
+        dup_note = f"（重复记录 {item['_dup_count']} 次）" if item['_dup_count'] > 1 else ''
+        lines.append(f"- [{item['validation_state']}] {item['title'] or item['opportunity_id']}{dup_note}"
+                     f" · 置信度 {float(item.get('confidence') or 0):.2f}")
     lines.append('')
     lines.append('## 经济数据')
     if not report['economic']:
         lines.append('本窗口没有新的派生指标。')
     for item in report['economic'][:20]:
-        lines.append(f"- {item['dataset_id']} {item['period']} {item['formula']} ="
-                     f" {item['value']}")
+        ind = f"（{item['indicator']}）" if item.get('indicator') else ''
+        lines.append(f"- {item['dataset_id']}{ind} {item['period']} {item['formula']} ="
+                     f" {_fmt_econ_value(item.get('value'))}")
     lines.append('')
     regression = report.get('regression') or {}
     reg_heading = {'monthly': '## 月度回归核验', 'yearly': '## 年度回归核验'}.get(
@@ -405,13 +604,70 @@ def render_text(report):
     lines.append('## 缺口与版本')
     gaps = report.get('gaps') or {}
     lines.append(f"无证据主张 {gaps.get('claims_without_evidence', 0)} · 未核实 {gaps.get('unverified', 0)} · "
-                 f"分析失败 {gaps.get('analysis_failures', 0)} · 覆盖率 {gaps.get('coverage')} · "
-                 f"发布门禁 {gaps.get('publication_status')}")
+                 f"分析失败 {gaps.get('analysis_failures', 0)} · 覆盖率 {_fmt_coverage(gaps.get('coverage'))} · "
+                 f"发布门禁 {_fmt_gate(gaps.get('publication_status'))}")
     lines.append('规则版本：' + ('，'.join(report.get('versions') or []) or '未记录'))
     lines.append('')
     lines.append('未测量：' + '，'.join(report['not_measured']))
     return '\n'.join(lines) + '\n'
 
+
+def _inline_md(text):
+    """Safely render inline **bold**, `code`, and *italic* after HTML-escaping."""
+    escaped = html.escape(text)
+    escaped = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', escaped)
+    escaped = re.sub(r'`([^`]+)`', r'<code style="background:#e2e8f0;padding:1px 4px;border-radius:3px;font-size:.92em;">\1</code>', escaped)
+    escaped = re.sub(r'(?<!\*)\*([^*]+)\*(?!\*)', r'<em>\1</em>', escaped)
+    return escaped
+
+
+def _synthesis_html(report):
+    md = ((report.get('synthesis') or {}).get('markdown') or '').strip()
+    if not md:
+        return ''
+    out = ['<div style="background:#f8fafc;border:1px solid #cbd5e1;border-left:4px solid #2563eb;padding:16px 20px;margin:16px 0;">']
+    lines = md.splitlines()
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        s = raw.strip()
+        if not s:
+            i += 1
+            continue
+        # Markdown pipe table block
+        if s.startswith('|') and s.endswith('|') and i + 1 < len(lines) and re.match(r'^\|[\s:|-]+\|$', lines[i + 1].strip()):
+            headers = [c.strip() for c in s.strip('|').split('|')]
+            i += 2
+            body_rows = []
+            while i < len(lines) and lines[i].strip().startswith('|') and lines[i].strip().endswith('|'):
+                cells = [c.strip() for c in lines[i].strip().strip('|').split('|')]
+                body_rows.append(cells)
+                i += 1
+            th = ''.join(f'<th style="background:#e2e8f0;padding:6px 8px;">{_inline_md(h)}</th>' for h in headers)
+            trs = ''.join(
+                '<tr>' + ''.join(f'<td style="padding:6px 8px;vertical-align:top;">{_inline_md(c)}</td>' for c in row) + '</tr>'
+                for row in body_rows
+            )
+            out.append(f'<table style="border-collapse:collapse;width:100%;margin:12px 0;font-size:13.5px;"><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table>')
+            continue
+        if s == '---':
+            out.append('<hr style="border:none;border-top:1px solid #cbd5e1;margin:12px 0;">')
+        elif s.startswith('### '):
+            out.append(f'<h3 style="margin:14px 0 6px;">{_inline_md(s[4:])}</h3>')
+        elif s.startswith('## '):
+            out.append(f'<h2 style="margin:16px 0 8px;">{_inline_md(s[3:])}</h2>')
+        elif s.startswith('# '):
+            out.append(f'<h2 style="margin:0 0 8px;">{_inline_md(s[2:])}</h2>')
+        elif s.startswith('> '):
+            out.append(f'<blockquote style="margin:8px 0;padding:8px 12px;background:#eff6ff;border-left:3px solid #3b82f6;">{_inline_md(s[2:])}</blockquote>')
+        elif s.startswith(('* ', '- ')):
+            indent = 28 if (len(raw) - len(raw.lstrip(' '))) >= 2 else 14
+            out.append(f'<p style="margin:4px 0 4px {indent}px;">• {_inline_md(s[2:])}</p>')
+        else:
+            out.append(f'<p style="margin:6px 0;">{_inline_md(s)}</p>')
+        i += 1
+    out.append('</div>')
+    return ''.join(out)
 
 
 def render_html(report):
@@ -435,15 +691,19 @@ def render_html(report):
            event.get('articles'), html.escape(str(event.get('first_seen_at') or '')[:10]))
         for event in report['events'][:50])
     opportunity_rows = ''.join(
-        '<tr><td>%s</td><td>%s</td><td>%.2f</td></tr>'
+        '<tr><td>%s</td><td>%s%s</td><td>%.2f</td></tr>'
         % (html.escape(str(item.get('validation_state'))),
            html.escape(str(item.get('title') or item.get('opportunity_id'))),
+           f'（×{item["_dup_count"]}）' if item['_dup_count'] > 1 else '',
            float(item.get('confidence') or 0))
-        for item in report['opportunities'][:50])
+        for item in _dedupe_opportunities(report['opportunities'])[:50])
     economic_rows = ''.join(
-        '<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>'
-        % (html.escape(str(item.get('dataset_id'))), html.escape(str(item.get('period'))),
-           html.escape(str(item.get('formula'))), item.get('value'))
+        '<tr><td>%s%s</td><td>%s</td><td>%s</td><td>%s</td></tr>'
+        % (html.escape(str(item.get('dataset_id'))),
+           f'（{html.escape(str(item["indicator"]))}）' if item.get('indicator') else '',
+           html.escape(str(item.get('period'))),
+           html.escape(str(item.get('formula'))),
+           html.escape(_fmt_econ_value(item.get('value'))))
         for item in report['economic'][:30])
     regression = report.get('regression') or {}
     regression_rows = ''.join(
@@ -468,6 +728,7 @@ table{border-collapse:collapse;width:100%;margin:1rem 0}td,th{border-bottom:1px 
 h1,h2{font-weight:600}.muted{color:#666}</style></head><body>
 <h1>Opportunity Radar · __LABEL__</h1>
 <p class="muted">窗口 __START__ → __END__</p>
+__SYNTHESIS__
 <p><strong>__GOVERNING__</strong></p>
 <p>事件 __EVENT_COUNT__（新增 __NEW_EVENTS__，多文章 __MULTI__） · 主张 __CLAIMS__ · 证据 __EVIDENCES__ · 冲突 __CONFLICTS__</p>
 <h2>__REG_HEADING__</h2><table><thead><tr><th>结论</th><th>主张</th><th>来源族</th><th>依据</th></tr></thead><tbody>__REGRESSION__</tbody></table>
@@ -486,6 +747,7 @@ h1,h2{font-weight:600}.muted{color:#666}</style></head><body>
         '__LABEL__': html.escape(report['label']),
         '__START__': html.escape(report['window']['start'][:10]),
         '__END__': html.escape(report['window']['end'][:10]),
+        '__SYNTHESIS__': _synthesis_html(report),
         '__GOVERNING__': html.escape(report.get('governing') or ''),
         '__REG_HEADING__': {'monthly': '月度回归核验', 'yearly': '年度回归核验'}.get(
             report['period'], '回归核验'),
@@ -506,14 +768,20 @@ h1,h2{font-weight:600}.muted{color:#666}</style></head><body>
         '__GAP_NOEV__': str(gaps.get('claims_without_evidence', 0)),
         '__GAP_UNVER__': str(gaps.get('unverified', 0)),
         '__GAP_FAIL__': str(gaps.get('analysis_failures', 0)),
-        '__GAP_COV__': html.escape(str(gaps.get('coverage'))),
-        '__GAP_GATE__': html.escape(str(gaps.get('publication_status'))),
+        '__GAP_COV__': html.escape(_fmt_coverage(gaps.get('coverage'))),
+        '__GAP_GATE__': html.escape(_fmt_gate(gaps.get('publication_status'))),
         '__VERSIONS__': html.escape('，'.join(report.get('versions') or []) or '未记录'),
         '__NOT_MEASURED__': html.escape('，'.join(report['not_measured'])),
     }
     for key, value in replacements.items():
         template = template.replace(key, value)
     return template
+
+def _atomic_write(path, text):
+    tmp = Path(str(path) + '.tmp')
+    tmp.write_text(text, encoding='utf-8')
+    os.replace(tmp, path)
+
 
 def write(report, out_dir='reports', archive=True):
     out = Path(out_dir)
@@ -522,17 +790,18 @@ def write(report, out_dir='reports', archive=True):
     name = f"{report['period']}-{stamp}"
     text = render_text(report)
     html_text = render_html(report)
-    (out / f'{name}.txt').write_text(text, encoding='utf-8')
-    (out / f'{name}.html').write_text(html_text, encoding='utf-8')
-    (out / f'{name}.json').write_text(
-        json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding='utf-8')
+    json_text = json.dumps(report, ensure_ascii=False, indent=2, default=str)
+    _atomic_write(out / f'{name}.txt', text)
+    _atomic_write(out / f'{name}.html', html_text)
+    _atomic_write(out / f'{name}.json', json_text)
+    _atomic_write(out / f'latest-{report["period"]}.txt', text)
+    _atomic_write(out / f'latest-{report["period"]}.html', html_text)
     if archive:
         arch = out / 'archive' / datetime.now().astimezone().strftime('%Y/%m/%d')
         arch.mkdir(parents=True, exist_ok=True)
-        (arch / f'{name}.txt').write_text(text, encoding='utf-8')
-        (arch / f'{name}.html').write_text(html_text, encoding='utf-8')
-        (arch / f'{name}.json').write_text(
-            json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding='utf-8')
+        _atomic_write(arch / f'{name}.txt', text)
+        _atomic_write(arch / f'{name}.html', html_text)
+        _atomic_write(arch / f'{name}.json', json_text)
     return {'text': str(out / f'{name}.txt'), 'html': str(out / f'{name}.html'),
             'json': str(out / f'{name}.json'), 'text_value': text, 'report': report}
 

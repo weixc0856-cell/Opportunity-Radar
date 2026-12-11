@@ -190,6 +190,112 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual((end.year, end.month, end.day), (2026, 11, 1))
         self.assertIn('自然月', period_report.render_text(report))
 
+    def test_weekly_synthesis_circuit_breaker_skips_llm_when_quiet(self):
+        called = []
+        items = [{'date': '2026-11-24', 'tier': 'T1', 'title': 'x', 'core_fact': 'y',
+                  'so_what': 'z', 'evidence_level': 'E1', 'source': 's', 'raw_url': 'https://e.invalid'}]
+        res = period_report.synthesize_weekly(
+            items, '2026-11-18T00:00:00+00:00', '2026-11-25T00:00:00+00:00',
+            llm_call=lambda sys_p, u: called.append(u) or 'should not run',
+            min_signal_threshold=8,
+        )
+        self.assertEqual(res['status'], 'quiet')
+        self.assertEqual(called, [])
+        self.assertIn('本周安静信号', res['markdown'])
+
+    def test_weekly_synthesis_calls_llm_when_threshold_met_and_renders(self):
+        items = [{'date': f'2026-11-1{i}', 'tier': 'T1' if i < 2 else 'T2', 'title': f'signal {i}',
+                  'core_fact': f'fact {i}', 'so_what': 'sw', 'evidence_level': 'E1',
+                  'source': 'TestSrc', 'raw_url': f'https://e.invalid/{i}'}
+                 for i in range(8)]
+        seen_payloads = []
+        def fake_llm(sys_p, user_payload):
+            seen_payloads.append((sys_p, user_payload))
+            return '```markdown\n# OPPORTUNITY RADAR · WEEKLY SYNTHESIS\n\n> **本周战略定调：** 垂直工作流胜过通用代理。\n```'
+        res = period_report.synthesize_weekly(
+            items, '2026-11-18T00:00:00+00:00', '2026-11-25T00:00:00+00:00',
+            llm_call=fake_llm, min_signal_threshold=8,
+        )
+        self.assertEqual(res['status'], 'synthesized')
+        self.assertFalse(res['markdown'].startswith('```'))
+        self.assertEqual(len(seen_payloads), 1)
+        self.assertIn('首席战略与研究合伙人', seen_payloads[0][0])
+        self.assertIn('signal 0', seen_payloads[0][1])
+        report = self._build()
+        report['synthesis'] = res
+        self.assertIn('垂直工作流胜过通用代理', period_report.render_text(report))
+        self.assertIn('垂直工作流胜过通用代理', period_report.render_html(report))
+
+    def test_weekly_high_signal_items_reads_nested_scoring_filters_noise_and_caps_source(self):
+        import json as _json
+        keys = [self._article(f'sw-{i}', 'simon-willison', NEW) for i in range(7)]
+        kf = self._article('filtered-1', 'media', NEW)
+        with self.uni.connect() as conn:
+            for i, key in enumerate(keys):
+                conn.execute('UPDATE articles SET source_name=? WHERE article_key=?', ('Simon Willison', key))
+                payload = {
+                    'analysis': {
+                        'action_title': f'独立观点 {i}',
+                        'summary_zh': f'【核心事实】事实内容 {i}',
+                        'so_what': f'【商业与认知启示】启示内容 {i}',
+                        'relevance': 'core',
+                    },
+                    'scoring': {
+                        'status': 'priority' if i == 0 else 'watch',
+                        'evidence_rank': 'E2' if i == 0 else 'E1',
+                        'evidence_level': 'full_text' if i == 0 else 'summary',
+                    },
+                }
+                conn.execute('INSERT INTO analyses VALUES(?,?,?,?,?,?)',
+                             (key, _json.dumps(payload, ensure_ascii=False), 90 - i, '', 'ok', NEW))
+            # Filtered item should be excluded even though analyses.status == 'ok'
+            conn.execute('INSERT INTO analyses VALUES(?,?,?,?,?,?)',
+                         (kf, _json.dumps({'analysis': {'action_title': '噪音', 'relevance': 'none'},
+                                           'scoring': {'status': 'filtered', 'evidence_rank': 'E0'}}, ensure_ascii=False),
+                          99, '', 'ok', NEW))
+            items = period_report.weekly_high_signal_items(conn, '2026-10-01T00:00:00+00:00', END, limit=20, max_per_source=3)
+        self.assertEqual(len(items), 3)
+        self.assertEqual(items[0]['tier'], 'T1')
+        self.assertEqual(items[0]['evidence_level'], 'E2')
+        self.assertEqual(items[1]['tier'], 'T2')
+        self.assertEqual(items[1]['evidence_level'], 'E1')
+        self.assertFalse(items[0]['core_fact'].startswith('【核心事实】'))
+        self.assertFalse(items[0]['so_what'].startswith('【商业与认知启示】'))
+
+    def test_synthesis_html_renders_markdown_tables_and_inline_formatting(self):
+        report = self._build()
+        report['synthesis'] = {
+            'status': 'synthesized',
+            'markdown': (
+                '# WEEKLY\n'
+                '> **本周战略定调：** 聚焦 `垂直工具` 与 *真实付费*。\n\n'
+                '| 维度 | 具体动作 |\n'
+                '| :--- | :--- |\n'
+                '| **1. 验证** | 做 <script>MVP</script> |\n'
+            ),
+        }
+        rendered = period_report.render_html(report)
+        self.assertIn('<strong>本周战略定调：</strong>', rendered)
+        self.assertIn('<code ', rendered)
+        self.assertIn('<em>真实付费</em>', rendered)
+        self.assertIn('<th ', rendered)
+        self.assertIn('&lt;script&gt;MVP&lt;/script&gt;', rendered)
+        self.assertNotIn('<script>MVP</script>', rendered)
+
+    def test_generic_assertion_claims_do_not_cross_match_as_restatements_and_none_gaps_format_cleanly(self):
+        kb = self._article('hn-old', 'media', BASE)
+        self._claim('cl-old', kb, 'Hacker News Show', 'assertion', BASE, BASE)
+        kn = self._article('hn-new', 'media', NEW)
+        self._claim('cl-new', kn, 'Hacker News Show', 'assertion', NEW, NEW)
+        report = self._build()
+        rows = {r['claim_id']: r for r in report['regression']['rows']}
+        self.assertEqual(rows['cl-old']['classification'], 'insufficient')
+        txt = period_report.render_text(report)
+        self.assertNotIn('覆盖率 None', txt)
+        self.assertNotIn('发布门禁 None', txt)
+        self.assertIn('覆盖率 未记录', txt)
+
+
 
 if __name__ == '__main__':
     unittest.main()

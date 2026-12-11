@@ -213,7 +213,11 @@ class LocalAnalyzer:
         self.model=model; self.timeout=timeout; self.max_tokens=max_tokens; self.api_key=api_key
         self.connect_retries=max(0,int(connect_retries))
         self.timeout_retries=max(0,int(timeout_retries))
-        self.backoff=tuple(float(x) for x in backoff) or DEFAULT_BACKOFF
+        if isinstance(backoff,str):
+            from .config import parse_backoff
+            self.backoff=parse_backoff(backoff,fallback=DEFAULT_BACKOFF)
+        else:
+            self.backoff=tuple(float(x) for x in backoff) or DEFAULT_BACKOFF
         self.retry_after_max=float(retry_after_max)
         self.retry_max_seconds=float(retry_max_seconds)
         self._sleep=sleep

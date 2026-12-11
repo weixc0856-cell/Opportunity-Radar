@@ -160,7 +160,7 @@ def _stats(items,fetched=0,new=0,queued=0,analyzed=0,failed=0,skipped=0,threshol
     st['empty_reason']=empty_reason(st); return st
 
 def _validate_report(subject,body,html,items=None,stats=None):
-    if not subject or '执行摘要' not in body or '<html' not in html.lower():
+    if not subject or ('执行摘要' not in body and '今日认知主线' not in body) or '<html' not in html.lower():
         raise ValueError('report validation failed; keeping the previous report')
     # Every number printed in the report must come from the records it renders. Recompute
     # the status counts here rather than trusting a value passed alongside them.
@@ -412,7 +412,7 @@ def _stored_items(store,sources,since=None,keys=None):
             unresolved+=1
             logging.warning('Legacy record matched no source; lane derived from content only: %s',r['title'][:80])
         lane=sc.get('lane') or derive_lane({},d.get('analysis',{}),source,sc.get('classification',{}))
-        items.append({'title':r['title'],'url':r['url'],'source_name':r['source_name'],'analysis':d.get('analysis',{}),
+        items.append({'title':r['title'],'url':r['url'],'published':r.get('published',''),'source_name':r['source_name'],'analysis':d.get('analysis',{}),
                       'score':r['score'],'status':sc.get('status','filtered'),'filter_reason':sc.get('filter_reason',''),
                       'source_id':meta.get('source_id','') or r.get('source_id',''),
                       'intelligence_lines':getattr(source,'intelligence_lines',''),
@@ -434,8 +434,9 @@ def _render_only(store,s,cfg):
     """Rebuild the report from stored analyses without calling the model or re-scoring."""
     rows=(load_sources()+youtube_source.source_objects(youtube_source.load_config())
           +web_discovery.source_objects(web_discovery.load_config()))
-    # Scope to the newest run that analysed something, not to every analysis ever stored.
-    since=store.last_analysis_run_started_at()
+    # Scope to the newest run that analysed something, so items and run stats come from the same run.
+    run=store.last_analysis_run() or store.latest_run() or {}
+    since=run.get('started_at') if run.get('analyzed_count') else store.last_analysis_run_started_at()
     items,matched=_stored_items(store,rows,since=since)
     attach_validation(store,items)
     unresolved=matched['unresolved']; matched_id=matched['matched_id']; matched_name=matched['matched_name']
@@ -445,7 +446,6 @@ def _render_only(store,s,cfg):
     caps=apply_source_caps(items,rows)
     # A re-render must report the run it renders, not "as many as it found": the run fetched
     # 40 articles and analysed 21 of them, and saying 21 hides the 19 already-analyzed ones.
-    run=store.latest_run() or {}
     run_fetched=int(run.get('article_count') or len(items))
     run_analyzed=int(run.get('analyzed_count') or len(items))
     stats={'fetched':run_fetched,'new':0,'updated':0,'queued':run_analyzed,'analyzed':run_analyzed,
@@ -531,15 +531,18 @@ def build_watchlist(store, pipe, limit=WATCH_LIST_LIMIT):
     titles = {}
     try:
         with store.connect() as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             opportunities = [dict(row) for row in conn.execute(
                 """SELECT o.title, o.confidence, o.validation_state,
                           (SELECT COUNT(*) FROM opportunity_links l
                             WHERE l.opportunity_id=o.opportunity_id) AS links
                      FROM opportunities o
                     WHERE o.validation_state='signal_detected'
-                    ORDER BY o.confidence DESC, links DESC, o.first_seen_at DESC""")]
+                    ORDER BY o.confidence DESC, links DESC, o.first_seen_at DESC""")] \
+                if {'opportunities', 'opportunity_links'}.issubset(tables) else []
             titles = {row['article_key']: row['title'] for row in
-                      conn.execute('SELECT article_key, title FROM articles')}
+                      conn.execute('SELECT article_key, title FROM articles')} \
+                if 'articles' in tables else {}
             links = [dict(row) for row in conn.execute(
                 """SELECT l.basis, l.confidence, l.status,
                           e1.title_norm AS left_title, e2.title_norm AS right_title
@@ -548,7 +551,8 @@ def build_watchlist(store, pipe, limit=WATCH_LIST_LIMIT):
                      LEFT JOIN events e2 ON e2.event_id=l.right_key
                     WHERE l.left_kind='event' AND l.right_kind='event'
                       AND l.status='candidate'
-                    ORDER BY l.created_at DESC""")]
+                    ORDER BY l.created_at DESC""")] \
+                if {'event_links', 'events'}.issubset(tables) else []
     except Exception:
         # An old database without these tables must not break the digest.
         logging.exception('Watchlist query failed; the weak-signal section stays empty')
@@ -629,23 +633,57 @@ def _period_due_calendar(report_dir, prefix, unit):
     return now.year != last.year
 
 
+def _weekly_llm_caller(settings):
+    if not (settings.llm_base_url and settings.llm_model):
+        return None
+    from .analyzer import LocalAnalyzer
+    analyzer = LocalAnalyzer(
+        settings.llm_base_url,
+        settings.llm_model,
+        timeout=settings.llm_timeout,
+        max_tokens=max(2400, settings.llm_max_tokens),
+        api_key=settings.llm_api_key,
+        connect_retries=settings.llm_connect_retries,
+        timeout_retries=settings.llm_timeout_retries,
+        backoff=parse_backoff(settings.llm_retry_backoff),
+        retry_after_max=settings.llm_retry_after_max,
+        retry_max_seconds=settings.llm_retry_max_seconds,
+        api_style=settings.llm_api_style,
+    )
+
+    def _call(system_prompt, user_content):
+        messages = [{'role': 'system', 'content': system_prompt},
+                    {'role': 'user', 'content': user_content}]
+        return analyzer.complete(messages, max_tokens=max(2400, settings.llm_max_tokens), temperature=0.2)
+
+    return _call
+
+
 def _write_period_report(settings, period):
     from . import period_report
-    report = period_report.build(settings.db_path, period)
+    llm_call = _weekly_llm_caller(settings) if period == 'weekly' else None
+    try:
+        report = period_report.build(settings.db_path, period, llm_call=llm_call)
+    except Exception as exc:
+        if llm_call is None:
+            raise
+        logging.warning('Weekly LLM synthesis failed (%s: %s); falling back to deterministic report',
+                        type(exc).__name__, exc)
+        report = period_report.build(settings.db_path, period, llm_call=None)
     result = period_report.write(report, settings.report_dir)
     logging.info('%s report written: %s', period, result['text'])
     return {'period': period, 'text': result['text'], 'json': result['json'],
             'events': report['event_count'], 'claims': report['claim_count'],
-            'opportunities': len(report['opportunities'])}
+            'opportunities': len(report['opportunities']),
+            'synthesis_status': (report.get('synthesis') or {}).get('status', '')}
 
 
 def _maybe_period_reports(settings):
-    """Weekly on a trailing 7-day cadence; monthly at the start of each calendar month
-    (summarising the previous month) and yearly at the start of each calendar year
-    (summarising the previous year), with catch-up by the last report's mtime."""
+    """Weekly on Sunday (weekday == 6) or when >= 7 days overdue; monthly/yearly on calendar boundaries."""
     written = []
-    if _period_due(settings.report_dir, 'weekly', 6):
-        written.append(_write_period_report(settings, 'weekly'))
+    if datetime.now().weekday() == 6 or _period_due(settings.report_dir, 'weekly', 7):
+        if _period_due(settings.report_dir, 'weekly', 1):
+            written.append(_write_period_report(settings, 'weekly'))
     if _period_due_calendar(settings.report_dir, 'monthly', 'month'):
         written.append(_write_period_report(settings, 'monthly'))
     if _period_due_calendar(settings.report_dir, 'yearly', 'year'):
@@ -679,9 +717,11 @@ def main(argv=None):
     if args.validation_record:
         return _record_validation(s,args)
     rotate_log(s.log_path)
-    handlers=[logging.FileHandler(s.log_path,encoding='utf-8'),logging.StreamHandler(sys.stdout)]
-    for h in handlers: h.addFilter(RedactFilter())
-    logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s',handlers=handlers)
+    root_logger=logging.getLogger()
+    if not root_logger.handlers:
+        handlers=[logging.FileHandler(s.log_path,encoding='utf-8'),logging.StreamHandler(sys.stdout)]
+        for h in handlers: h.addFilter(RedactFilter())
+        logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s',handlers=handlers)
     Path(s.report_dir).mkdir(parents=True,exist_ok=True)
     cfg=load_scoring(); lanes_cfg=cfg.get('lanes'); lane_weights,lane_thresholds=lane_display_config(cfg)
     min_chars=(cfg.get('evidence') or {}).get('full_text_min_chars')
@@ -732,7 +772,7 @@ def main(argv=None):
     youtube_sources=youtube_source.source_objects(youtube_config)
     discovery_config=web_discovery.load_config()
     discovery_sources=web_discovery.source_objects(discovery_config)
-    approved_feed_ids={x.freshrss_feed_id for x in sources}
+    approved_feed_ids={x.freshrss_feed_id for x in sources if x.freshrss_feed_id and not x.freshrss_feed_id.startswith('direct:')}
     source_by_feed={x.freshrss_feed_id:x for x in sources}
     source_by_id={x.source_id:x for x in sources+youtube_sources+discovery_sources}
     try:
@@ -768,6 +808,27 @@ def main(argv=None):
             raw=[a for a in client.fetch_articles(pool_limit,feed_ids=ordered_feed_ids(approved_feed_ids)) if a.feed_id in approved_feed_ids]
         in_window=filter_articles(raw,win_start,win_end)
         articles=in_window[:s.max_articles]
+        # Direct RSS sources (curated essays/newsletters without a FreshRSS feed ID) get their own
+        # bounded, balanced slice so high-volume FreshRSS feeds cannot starve them out.
+        try:
+            from . import radar_fetcher
+            direct_raw=radar_fetcher.collect_direct_sources(sources,hours_lookback=72,timeout=s.request_timeout)
+            direct_in_window=filter_articles(direct_raw,win_start,win_end)
+            seen_urls={a.url for a in articles}
+            direct_selected=[]; per_source={}
+            for a in direct_in_window:
+                if a.url in seen_urls: continue
+                sid=getattr(a,'source_id',a.feed_id)
+                if per_source.get(sid,0)>=2: continue
+                per_source[sid]=per_source.get(sid,0)+1
+                seen_urls.add(a.url)
+                direct_selected.append(a)
+                if len(direct_selected)>=15: break
+            if direct_selected:
+                articles.extend(direct_selected)
+                logging.info('Direct RSS collected: fetched=%d selected=%d',len(direct_raw),len(direct_selected))
+        except Exception:
+            logging.exception('Direct RSS collector failed; continuing with FreshRSS sources')
         # Opt-in page fetch: the registry decides per source; the evidence rules do not move.
         pages_fetched=apply_article_bodies(articles,source_by_feed)
         # YouTube is optional and isolated: a failed collector is reported, never fatal.
@@ -929,7 +990,12 @@ def main(argv=None):
         html=render_html(items,stats)
         email_html=render_html(items,stats,include_appendix=False)
         if args.period=='auto' and not args.dry_run:
-            stats['period_reports']=_maybe_period_reports(s)
+            # Periodic report generation must never abort daily publication or email delivery.
+            try:
+                stats['period_reports']=_maybe_period_reports(s)
+            except Exception as exc:
+                logging.exception('Periodic report generation failed; continuing with daily publication')
+                stats['period_report_error']=f'{type(exc).__name__}: {exc}'
         store.update_run(rid,stage='rendering')
         archive_path,report_hash=_write(s.report_dir,subject,body,html,items=items,stats=stats,run_id=rid,
                                               email_body=email_body,email_html=email_html)

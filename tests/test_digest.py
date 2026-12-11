@@ -269,13 +269,74 @@ class EmailEditionTests(unittest.TestCase):
   return [it]
 
  def test_email_edition_omits_appendices(self):
-  _,body=render_digest(self._items(),stats(fetched=1,analyzed=1),'2026-10-20',include_appendix=False)
-  for heading in ('一、执行摘要（情报主线）','二、情报整合与长线关注','三、证据与方法'):
-   self.assertIn(heading,body)
-  for heading in ('四、附录 D','五、附录 A','六、附录 B','七、附录 C'):
-   self.assertNotIn(heading,body)
-  self.assertIn('完整附录已存档',body)
-  self.assertIn('不随邮件发送',body)
+  _,body=render_digest(self._items(),stats(fetched=1,analyzed=1,model='claude-sonnet-5',prompt_version='10',prompt_hash='abc12345'),'2026-10-20',include_appendix=False)
+  self.assertIn('今日认知主线',body)
+  self.assertIn('深度信号（商业逻辑与认知破壁）',body)
+  for removed in ('三、证据与方法','四、附录 D','五、附录 A','六、附录 B','七、附录 C','提示词 v10','abc12345','完成标准','切入点'):
+   self.assertNotIn(removed,body)
+  self.assertIn('已归档至本地数据库',body)
+
+ def test_email_edition_uses_three_tier_funnel_and_folds_noise(self):
+  long_insight='这是一段超过八十个字符的完整商业与认知启示说明，绝对不应该在渲染阶段被截断成省略号，必须完整展示给读者阅读。'
+  t1=validation_item('priority',88,'high value signal')
+  t1['analysis']['so_what']=long_insight
+  t2=item('watch',62,'industry watch item')
+  t2['analysis']={'action_title':'行业风向测试','so_what':'大厂试水新入口，保持关注','relevance':'peripheral','actionability':'none'}
+  t2_noise=item('watch',60,'DealBook empty summit')
+  t2_noise['analysis']={'action_title':'DealBook 空谈峰会','so_what':'无实质数据与商业增量','relevance':'none','actionability':'none'}
+  t3=item('filtered',20,'noise pr',reason='no_business_signal')
+  _,body=render_digest([t2,t2_noise,t3,t1],stats(fetched=4,analyzed=4),'2026-10-20',include_appendix=False)
+  self.assertIn('1. [综合信号] high value signal',body)
+  self.assertIn(long_insight,body)
+  self.assertNotIn('…',body)
+  self.assertIn('商业与经济速览（30 秒拓宽视野）',body)
+  self.assertIn('行业风向测试：大厂试水新入口，保持关注',body)
+  self.assertNotIn('DealBook 空谈峰会',body)
+  self.assertNotIn('noise pr',body)
+  self.assertIn('已自动过滤 2 篇无实质数据的峰会空谈、统计预告及品牌赞助噪音',body)
+
+ def test_email_edition_strips_duplicated_field_prefixes_and_dedupes_same_story(self):
+  t1=validation_item('priority',88,'AWS AgentCore payments')
+  t1['published']='2026-12-09T10:00:00+00:00'
+  t1['analysis']['action_title']='AWS 把 agent 支付做成托管层。'
+  t1['analysis']['summary_zh']='【核心事实】AWS 发布 AgentCore 托管支付。'
+  t1['analysis']['so_what']='【商业与认知启示】平台收走信任控制层。'
+  dup1=item('watch',77,'Hawley Introduces AI Data Center Moratorium Bill to Protect American Families')
+  dup1['source_name']='U.S. Senate (.gov)'
+  dup1['url']='https://senate.example/1'
+  dup1['analysis']={'action_title':'美参议员提AI数据中心暂停法案','so_what':'【商业与认知启示】算力基建面临地方政治风险。','relevance':'adjacent','actionability':'monitor'}
+  dup2=item('watch',68,'Senator Hawley introduces a data center moratorium bill, the first from a Republican')
+  dup2['source_name']='TechCrunch AI'
+  dup2['url']='https://tc.example/2'
+  dup2['analysis']={'action_title':'数据中心暂停令首现共和党','so_what':'【商业与认知启示】数据中心审批政治化。','relevance':'adjacent','actionability':'monitor'}
+  _,body=render_digest([t1,dup1,dup2],stats(fetched=3,analyzed=3),'2026-12-10',include_appendix=False)
+  self.assertNotIn('核心事实：【核心事实】',body)
+  self.assertNotIn('商业与认知启示：【商业与认知启示】',body)
+  self.assertNotIn('：【商业与认知启示】',body)
+  self.assertIn('2026-12-09',body)
+  self.assertNotIn('。；',body)
+  self.assertIn('美参议员提AI数据中心暂停法案',body)
+  self.assertNotIn('数据中心暂停令首现共和党',body)
+  self.assertIn('另见 TechCrunch AI',body)
+
+ def test_email_funnel_enforces_source_diversity_and_carried_over_label(self):
+  items=[]
+  for i in range(4):
+   it=item('watch',80-i,f'Blog post {i}')
+   it['source_name']='Prolific Blog'
+   it['url']=f'https://blog.example/{i}'
+   it['analysis']={'action_title':f'单源观点 {i}','so_what':f'单源启示 {i}','relevance':'adjacent','actionability':'monitor'}
+   items.append(it)
+  other=item('watch',65,'Macro indicator shift')
+  other['source_name']='BEA News'
+  other['url']='https://bea.example/1'
+  other['analysis']={'action_title':'美国宏观消费分化','so_what':'关注真实消费支出结构','relevance':'adjacent','actionability':'monitor'}
+  items.append(other)
+  _,body=render_digest(items,stats(fetched=5,analyzed=0,skipped=5),'2026-12-10',include_appendix=False)
+  self.assertIn('本轮无新增分析，沿用最新结果',body)
+  self.assertIn('美国宏观消费分化',body)
+  # Prolific Blog gets capped at 2 before backfilling, so BEA News appears ahead of Blog post 2/3
+  self.assertLess(body.index('美国宏观消费分化'),body.index('单源观点 2'))
 
  def test_email_edition_keeps_excluded_counts_visible(self):
   it=item('priority',94,'supply'); it['distribution']='deferred'
