@@ -69,18 +69,17 @@ R0–R6 已进入同一生产管线。每日 `cli` 在分析后自动执行 R1 �
 实体/谱系、事件候选、`verify` 核验、Opportunity 发现、经济数据同步与 R6 质量快照。
 生产库已迁移到 schema v9；历史 skeleton Claim 的 `period` 已修正，`source_id` 已回填。
 Opportunity 只创建 `signal_detected`，不自动声称 problem/buyer/payment 已验证。
-生产分析器使用 V9（`OR_PROMPT_PATH=prompts/analyst_v9.md`，新增 `action_title`/`so_what`/`why_now`/`kill_criteria`）；V8 保留为回滚版本。
+生产分析器使用 V10（`OR_PROMPT_PATH=prompts/analyst_v10.md`，面向 OPC 与跨界认知内参，产出纯正文 `action_title`/`summary_zh`/`so_what`/`why_now`/`kill_criteria` 且过滤空谈预告）；V9/V8 保留为回滚版本。
 分析后端走 Anthropic Messages 路由（`OR_LLM_API_STYLE=anthropic`，cc switch 本地代理
 `http://127.0.0.1:15721/v1`，模型 `claude-sonnet-5`）；本地 Qwen + 8080 保留为回滚后端，
 见 `docs/OPERATIONS.md` 的 Analyzer backend。
-日报每日 06:00，周报/月报/年报由 `--period auto` 按 7/30/365 天节奏生成；月/年含回归核验。
-日报已重定位为个人情报站：主体为政策/媒体/市场整合与长线关注（第一至三节），机会/买方/
-就绪度/验证层降为附录 D（经核实后才用于投资/低成本创业）。邮件只发送第一至三节与附录说明；
-附录 D/A/B/C 按 `report_hash` 写入 SQLite `report_sections` 并随归档保存，管理台 `/report`
-仍提供完整版。就绪度（决策级/验证级/观察级）仍确定性计算并门禁附录 D 的关键判断，
-`existing_purchase` 只算验证级；情报主体未核实不作为投入依据。
-可选扩展源：YouTube 访谈字幕（`youtube_source.py`）与公开检索（`web_discovery.py`），
-由 `OR_YOUTUBE_ENABLED` / `OR_DISCOVERY_ENABLED` 控制，默认关闭；只走公开 RSS/API、
+日报每日 06:00，周报/月报/年报由 `--period auto` 按周日或逾期 7 天 / 自然月 / 自然年节奏生成；
+周报支持跨天综合（`prompts/weekly_synthesis.md` + 低信号熔断），且周期报告异常与日报发布隔离，不阻断每日投递；月/年含回归核验。
+日报定位为个人情报站：完整版（本地与管理台 `/report`）保留第一至三节政策/媒体/市场整合、证据方法与附录 D/A/B/C；
+邮件版采用三层漏斗（`今日认知主线` + `一、深度信号` + `二、商业与经济速览` + 噪音折叠计数），含前缀清洗、同题近重复合并、单源多样性上限与发布日期展示，完整证据链与附录按 `report_hash` 写入 SQLite `report_sections` 并归档。
+就绪度（决策级/验证级/观察级）仍确定性计算并门禁附录 D 的关键判断，`existing_purchase` 只算验证级；情报主体未核实不作为投入依据。
+可选扩展源：直连精选 RSS（`radar_fetcher.py`，`direct:<source_id>` 独立限额通道，不与 FreshRSS 互相挤占）、YouTube 访谈字幕（`youtube_source.py`）与公开检索（`web_discovery.py`），
+其中 YouTube 与公开检索由 `OR_YOUTUBE_ENABLED` / `OR_DISCOVERY_ENABLED` 控制，默认关闭；只走公开 RSS/API、
 robots 允许的页面与人工/自动字幕，不下载整片、不绕过限制，证据按 E1 上限处理。
 
 ## 文档地图

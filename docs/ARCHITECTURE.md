@@ -1,9 +1,9 @@
 # Architecture
 
-1. FreshRSS manages approved subscriptions.
+1. FreshRSS manages approved subscriptions; `radar_fetcher.py` concurrently fetches approved direct RSS/Atom sources (`direct:<source_id>`) in a separate bounded slice (balanced per source, deduped by URL) so high-volume FreshRSS feeds cannot starve curated newsletters/essays.
 2. `freshrss_client.py` reads the FreshRSS Fever API; it does not crawl arbitrary sites.
 3. `source_policy.py` reads the local source register. Keep FreshRSS subscriptions limited to approved sources.
-4. `analyzer.py` sends one article at a time to the model. On the Anthropic route it marks the
+4. `analyzer.py` sends one article at a time to the model (production prompt `prompts/analyst_v10.md`; v9/v8 kept for rollback). On the Anthropic route it marks the
    stable system prefix cacheable (`cache_control`, guarded by `OR_LLM_PROMPT_CACHE` with a sticky
    HTTP-400 fallback for proxies that drop the field); OpenAI/llama.cpp never receive it. It trims
    boilerplate from the prompt summary (quote locating still runs on the full text) and records
@@ -12,17 +12,18 @@
 6. `evidence.py` decides how much source text we hold (`content_basis`) and what it can support
    (`evidence_state`); `lanes.py` routes the article to editorial lane A, B or C; `scoring.py`
    computes a deterministic per-lane ranking that is gated by the evidence state.
-7. `digest.py` renders two editions from one item set. Since 2026-11-21 the brief is a personal
-   intelligence station: the lead (sections 1–3) is policy/media/market integration plus a
-   long-term attention board grouped by intelligence mainline and event, with source angles
-   (official/media/market) and verification status; the emailed edition carries sections 1–3 plus
-   an appendix note. The opportunity/readiness/validation layer is demoted to appendix D (kept for
-   downstream investment / low-cost entrepreneurship, usable only after verification) and is still
-   gated by a deterministic readiness level (decision / validation / monitor); `existing_purchase`
-   alone never supports a decision. `render_html.py` follows the same split, but the emailed
-   edition is rebuilt with inline-styled tables only (no `<style>` block, CSS grid/flex or SVG,
-   which mail clients strip) while the full/local edition keeps the consulting-sheet layout;
-   `Store.save_report_sections` keeps appendices (incl. `appendix_d`) in SQLite by report hash.
+7. `digest.py` renders two editions from one item set. The full/local edition (sections 1–3 +
+   appendices D/A/B/C) is a personal intelligence station with policy/media/market integration,
+   basis of preparation, and downstream opportunity/readiness/validation in appendix D (gated by
+   deterministic readiness; `existing_purchase` alone never supports a decision). The emailed
+   edition (`include_appendix=False`) uses a 3-tier funnel (`email_funnel`: headline + T1 deep
+   signals + T2 brief scan + folded noise counts) with field-prefix sanitisation, near-duplicate
+   story folding and per-source diversity caps. `render_html.py` renders the emailed edition with
+   inline-styled tables only (no `<style>`, CSS grid/flex or SVG) while the full edition keeps the
+   consulting-sheet layout; `Store.save_report_sections` keeps appendices in SQLite by report hash.
+   `period_report.py` rebuilds weekly/monthly/yearly reports from the stored graph (plus optional
+   LLM weekly synthesis via `prompts/weekly_synthesis.md` with a quiet-week circuit breaker) and is
+   fault-isolated from daily publication.
 8. `email_sender.py` sends SMTP mail using the brief edition only.
 9. SQLite stores analysis and run records.
 10. `publication.py` decides PASS / PASS_WITH_LIMITATIONS / HOLD from analysis coverage; HOLD sends nothing.

@@ -200,6 +200,21 @@ N0–N5 只处理本轮成功分析、且 N1 找到数字候选的文章；上�
 - 未做/待观察：月/年回归基线随时间积累才有跨期确认/反证；YouTube 本机字幕若 429 该通道自动跳过
   （已记录来源问题，不影响其余源）。
 
+### 项目全量 Review、管线稳定性修复与输出质量升级（2026-12-11）
+
+- **P0 生产缺陷修复**：
+  - **周报回退参数崩溃（导致 Run 52–60 连续失败）**：`cli._weekly_llm_caller` 将字符串 `llm_retry_backoff` 直接传入 `LocalAnalyzer` 触发 `ValueError: could not convert string to float: ','`，且未隔离异常导致整轮日报被置为 HOLD。已改为 `parse_backoff()` 并在 `LocalAnalyzer.__init__` 兼容字符串参数；`_maybe_period_reports` 与日报发布隔离，失败记录到 `stats['period_report_error']` 并在完整版方法节明示。
+  - **直连 RSS 源被截断（此前 0 篇入库）**：`radar_fetcher.py` 的 13 个精选直连 RSS 源此前拼在 FreshRSS 列表末尾被 `[:max_articles]` 全部切掉。现改为独立限额通道（72h 回看、单源最多 2 篇、单轮最多 15 篇、URL 去重），正文优先取更完整的 `content:encoded`；`admin_server.validate_source_rows` 放行 `direct:<source_id>`。
+  - **Opportunity 重复入库与审计误报**：`opportunity_discovery.discover` 创建前检查同 `article_key` 的既有 `seed_signal` 链接，防止重分析产生重复记录；`audit._load_sources` 加载 `.env` 并纳入已配置 YouTube/公开检索源，消除 202 条 `search:*` 误报 ERROR；`build_watchlist` 先检查表存在性；`cli.main` 避免重复挂载 `FileHandler` 泄漏。
+- **输出质量升级（不改动评分权重/证据门槛/发布门禁）**：
+  - **提示词 v10 + 邮件三层漏斗**：启用 `prompts/analyst_v10.md`，禁止字段值重复输出 `【核心事实】`/`【商业与认知启示】` 前缀；`digest.strip_field_prefix` 在渲染层同步清洗历史记录。邮件版增加同题近重复故事合并（`另见 …`）、单源多样性上限（默认 2 篇）、发布日期显示与沿用结果明示；`store.list_analyses` 与 `cli._stored_items` 补传 `published` 字段。
+  - **周报综合与回归修复**：`period_report.weekly_high_signal_items` 改为读取嵌套 `scoring.status`/`evidence_rank`，修复此前未过滤 `filtered` 且全量降为 `T2/E0` 的问题，并加入去重与单源上限；`synthesize_weekly` 自动剥离外层 Markdown 代码围栏；`_synthesis_html` 支持渲染 Markdown 表格与行内加粗/代码/斜体；回归核验不再把通用 `assertion` 谓词跨文章误判为重述并按实质优先级排序；修复 `覆盖率 None`/`发布门禁 None`、机会列表去重、经济指标数值格式化与原子写盘（另输出 `latest-{period}.{txt,html}`）。
+- **验证证据**：
+  - 全量单元测试：**1152 项通过**（2 项环境跳过，新增 `test_radar_fetcher.py` 及分析器/邮件/周报/管理台回归测试），无 `ResourceWarning`。
+  - 合规与只读审计：`source_audit` 63 行 / 37 启用 / **0 errors / 0 warnings**；`unified_main audit` 返回 **`PARTIAL`（0 ERROR）**。
+  - 真实库只读渲染：基于 `data/opportunity_radar.sqlite3` 执行 `--render-only` 与周报重建，确认邮件 HTML 无 `<style>/<svg>/grid/flex`、无重复前缀、同题已合并、周报恢复 `T1/E2` 与真实开放回归项（由 1,029 误报降至 6 条）。
+- **未验证项（显式说明）**：当前本机分析代理 `127.0.0.1:15721` 未运行，因此**真实调模型分析、直连 RSS 在线抓取与周报 LLM 综合调用**尚未在本次会话实测，待代理启动后运行一次 `--dry-run` / `--period weekly` 验证。
+
 ## 5. 当前限制（不掩盖）
 
 1. **事件聚合**：135 events / 135 articles，0 个多文章事件；独立来源佐证 0；转载
