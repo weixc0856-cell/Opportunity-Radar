@@ -45,6 +45,7 @@ class Settings:
     smtp_host:str; smtp_port:int; smtp_username:str; smtp_password:str
     email_from:str; email_to:str; smtp_starttls:bool
     max_articles:int; request_timeout:int; db_path:str; log_path:str; report_dir:str
+    freshrss_max_age_days:int=14
     smtp_security:str=''; email_on_empty:bool=False; alert_after_failures:int=3
     sample_since:str=''; sample_until:str=''
     model_autostart:bool=False; model_start_timeout:int=600
@@ -85,6 +86,7 @@ class Settings:
                    smtp_host=g('OR_SMTP_HOST'),smtp_port=port,smtp_username=g('OR_SMTP_USERNAME'),smtp_password=g('OR_SMTP_PASSWORD'),
                    email_from=g('OR_EMAIL_FROM'),email_to=email_to,smtp_starttls=bval('OR_SMTP_STARTTLS',True),smtp_security=security,
                    max_articles=max(1,int(g('OR_MAX_ARTICLES','10'))),request_timeout=int(g('OR_REQUEST_TIMEOUT_SECONDS','20')),
+                   freshrss_max_age_days=max(0,int(g('OR_FRESHRSS_MAX_AGE_DAYS','14'))),
                    db_path=g('OR_DB_PATH','data/opportunity_radar.sqlite3'),log_path=g('OR_LOG_PATH','reports/opportunity-radar.log'),report_dir=g('OR_REPORT_DIR','reports'),
                    email_on_empty=bval('OR_EMAIL_ON_EMPTY',False),alert_after_failures=max(1,int(g('OR_ALERT_AFTER_FAILURES','3'))),
                    sample_since=g('OR_SAMPLE_SINCE'),sample_until=g('OR_SAMPLE_UNTIL'),

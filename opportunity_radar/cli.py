@@ -1,5 +1,5 @@
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import argparse, hashlib, json, logging, os, re, sqlite3, sys
 from pathlib import Path
 from .config import Settings, load_scoring, parse_backoff
@@ -133,7 +133,7 @@ def evaluate(article,analysis,weights=None,thresholds=None,model='',source=None,
 
 def sample():
     from types import SimpleNamespace
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone, timezone
     a={'category':'customer_pain','summary_zh':'离线示例：小型餐厅每周手工排班与核对工时，重复性工作可能存在自动化需求，需访谈核实。',
        'pain_point':'每周手工排班并重复核对工时，平均耗费两小时以上','target_customer':'使用 Excel 排班的独立餐厅老板',
        'commercial_signal':'尚无真实付费证据','revenue_claim':'none','evidence_quotes':['重复性工作量可能存在自动化需求'],
@@ -189,7 +189,7 @@ def _write(report_dir,subject,body,html,name='latest-digest',archive=True,items=
     The archive stores this application's generated analysis, evidence metadata and report
     artifacts. It intentionally does not snapshot full third-party article bodies.
     """
-    from datetime import datetime
+    from datetime import datetime, timedelta, timezone
     d=Path(report_dir); d.mkdir(parents=True,exist_ok=True)
     text=subject+'\n\n'+body
     email_body=email_body if email_body is not None else body
@@ -381,6 +381,28 @@ def _alert(store,s,reason):
         logging.warning('Alert email sent after %d consecutive failures',n); return True
     except Exception:
         logging.exception('Failed to send alert email'); return False
+
+def _filter_recent_articles(articles, max_age_days, now=None):
+    """Drop stale FreshRSS items on normal daily runs so multi-week archive edits cannot hijack today's brief."""
+    if not max_age_days or max_age_days <= 0:
+        return list(articles)
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=int(max_age_days))
+    kept = []
+    for a in articles:
+        raw_pub = str(getattr(a, 'published', '') or '').strip()
+        if not raw_pub:
+            kept.append(a)
+            continue
+        try:
+            dt = datetime.fromisoformat(raw_pub.replace('Z', '+00:00'))
+        except ValueError:
+            kept.append(a)
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        if dt.astimezone(timezone.utc) >= cutoff:
+            kept.append(a)
+    return kept
 
 def _stored_items(store,sources,since=None,keys=None):
     """Rebuild report items from stored analyses, without calling the model.
@@ -807,12 +829,19 @@ def main(argv=None):
         if approved_feed_ids:
             raw=[a for a in client.fetch_articles(pool_limit,feed_ids=ordered_feed_ids(approved_feed_ids)) if a.feed_id in approved_feed_ids]
         in_window=filter_articles(raw,win_start,win_end)
+        if not (win_start or win_end) and getattr(s,'freshrss_max_age_days',0):
+            fresh_only=_filter_recent_articles(in_window,s.freshrss_max_age_days)
+            dropped_stale=len(in_window)-len(fresh_only)
+            if dropped_stale:
+                logging.info('FreshRSS recency filter dropped %d stale article(s) older than %d day(s)',
+                             dropped_stale,s.freshrss_max_age_days)
+            in_window=fresh_only
         articles=in_window[:s.max_articles]
         # Direct RSS sources (curated essays/newsletters without a FreshRSS feed ID) get their own
         # bounded, balanced slice so high-volume FreshRSS feeds cannot starve them out.
         try:
             from . import radar_fetcher
-            direct_raw=radar_fetcher.collect_direct_sources(sources,hours_lookback=72,timeout=s.request_timeout)
+            direct_raw=radar_fetcher.collect_direct_sources(sources,hours_lookback=168,timeout=s.request_timeout)
             direct_in_window=filter_articles(direct_raw,win_start,win_end)
             seen_urls={a.url for a in articles}
             direct_selected=[]; per_source={}
@@ -823,7 +852,7 @@ def main(argv=None):
                 per_source[sid]=per_source.get(sid,0)+1
                 seen_urls.add(a.url)
                 direct_selected.append(a)
-                if len(direct_selected)>=15: break
+                if len(direct_selected)>=20: break
             if direct_selected:
                 articles.extend(direct_selected)
                 logging.info('Direct RSS collected: fetched=%d selected=%d',len(direct_raw),len(direct_selected))

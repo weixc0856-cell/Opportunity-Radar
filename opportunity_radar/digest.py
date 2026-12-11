@@ -1287,6 +1287,7 @@ _NOISE_PHRASES = (
     '纯公告无数据', '纯发布公告', '无实质技术或产业增量', '无实质数据与商业增量',
     '无任何指标数值', '未披露技术细节与金额', '没有具体方案，也没有数据',
     '没有方案、数据或产品变化', '没有任何数据与方案',
+    '仅发布解读标题', '未披露任何可量化项目与投入', '纯标题无正文',
 )
 _PREVIEW_DOMAINS = ('ons.gov.uk', 'census.gov')
 _NARROW_FORUM_SOURCES = ('salome forum', 'paraview forum', 'simscale forum', 'precice forum')
@@ -1399,15 +1400,34 @@ def _t2_brief_line(x):
     return headline, signal
 
 
-def _funnel_rank_key(x):
+def _is_stale_for_email(x, date_label=None, stale_days=14):
+    pub = _pub_date_label(x)
+    if not pub or not date_label:
+        return False
+    try:
+        pub_dt = datetime.strptime(pub, '%Y-%m-%d').date()
+        ref_dt = datetime.strptime(str(date_label)[:10], '%Y-%m-%d').date()
+    except ValueError:
+        return False
+    return (ref_dt - pub_dt).days > stale_days
+
+
+def _is_cross_domain_pillar(x):
+    """Macro, policy or industrial supply-chain signals that break an AI-only echo chamber."""
+    return bool(set(lines_of(x)) & {MACRO, POLICY, INDUSTRY})
+
+
+def _funnel_rank_key(x, date_label=None):
     a = x.get('analysis') or {}
     rel_rank = {'core': 0, 'adjacent': 1, 'peripheral': 2, 'none': 3}.get(
         str(a.get('relevance') or '').strip().lower(), 2
     )
     readiness_rank = {'decision': 0, 'validation': 1, 'monitor': 2}.get(readiness_of(x), 2)
     narrow_penalty = 1 if _is_narrow_engineering(x) else 0
+    stale_penalty = 1 if _is_stale_for_email(x, date_label=date_label) else 0
     return (
         narrow_penalty,
+        stale_penalty,
         rel_rank,
         readiness_rank,
         0 if x.get('status') == 'priority' else 1,
@@ -1416,37 +1436,79 @@ def _funnel_rank_key(x):
     )
 
 
-def email_funnel(items, t1_limit=3, t2_limit=5, max_per_source=2):
-    """Three-tier funnel for the email edition: AI/business/macro first, zero empty-talk noise."""
+def email_funnel(items, t1_limit=3, t2_limit=5, max_per_source=2, date_label=None, cross_domain_target=2):
+    """Three-tier funnel for the email edition: fresh AI/business/macro balance, zero empty-talk noise."""
     shown = _shown(items)
     reps, _siblings = group_by_event(shown)
-    ranked = sorted(reps, key=_funnel_rank_key)
+    ranked = sorted(reps, key=lambda x: _funnel_rank_key(x, date_label=date_label))
     deduped, extra_sources_list, merged_count = _dedupe_email_candidates(ranked)
     t1_raw, t2_raw = [], []
     source_counts = {}
     deferred_by_diversity = []
     dropped_from_shown = merged_count
+
+    clean_candidates = []
     for x, extra_srcs in zip(deduped, extra_sources_list):
         if _is_email_noise(x):
             dropped_from_shown += 1
             continue
+        clean_candidates.append((x, extra_srcs))
+
+    # First pass: select T1 deep signals (strict priority/validation, fresh-first, source-capped).
+    remaining = []
+    for x, extra_srcs in clean_candidates:
         src_key = str(x.get('source_name') or '').strip().lower()
-        if max_per_source and src_key and source_counts.get(src_key, 0) >= max_per_source:
-            deferred_by_diversity.append((x, extra_srcs))
-            continue
         is_t1 = (not _is_narrow_engineering(x)) and (
             readiness_of(x) in ('decision', 'validation') or x.get('status') == 'priority'
         )
         if is_t1 and len(t1_raw) < t1_limit:
+            if max_per_source and src_key and source_counts.get(src_key, 0) >= max_per_source:
+                deferred_by_diversity.append((x, extra_srcs))
+                continue
             t1_raw.append((x, extra_srcs))
             if src_key:
                 source_counts[src_key] = source_counts.get(src_key, 0) + 1
-        elif len(t2_raw) < t2_limit:
+        else:
+            remaining.append((x, extra_srcs))
+
+    # Reserve up to `cross_domain_target` total email slots for strong macro/policy/supply-chain
+    # signals (core/adjacent, fresh) so the daily brief never degenerates into an AI-only feed.
+    t1_cross = sum(1 for x, _ in t1_raw if _is_cross_domain_pillar(x))
+    need_cross = max(0, min(t2_limit, cross_domain_target - t1_cross))
+    cross_picks = []
+    after_cross = []
+    for x, extra_srcs in remaining:
+        a = x.get('analysis') or {}
+        rel = str(a.get('relevance') or '').strip().lower()
+        src_key = str(x.get('source_name') or '').strip().lower()
+        if (
+            len(cross_picks) < need_cross
+            and _is_cross_domain_pillar(x)
+            and rel in ('core', 'adjacent')
+            and not _is_stale_for_email(x, date_label=date_label)
+            and not (max_per_source and src_key and source_counts.get(src_key, 0) >= max_per_source)
+        ):
+            cross_picks.append((x, extra_srcs))
+            if src_key:
+                source_counts[src_key] = source_counts.get(src_key, 0) + 1
+        else:
+            after_cross.append((x, extra_srcs))
+
+    t2_general_limit = max(0, t2_limit - len(cross_picks))
+    for x, extra_srcs in after_cross:
+        src_key = str(x.get('source_name') or '').strip().lower()
+        if max_per_source and src_key and source_counts.get(src_key, 0) >= max_per_source:
+            deferred_by_diversity.append((x, extra_srcs))
+            continue
+        if len(t2_raw) < t2_general_limit:
             t2_raw.append((x, extra_srcs))
             if src_key:
                 source_counts[src_key] = source_counts.get(src_key, 0) + 1
         else:
             dropped_from_shown += 1
+
+    t2_raw.extend(cross_picks)
+
     # Backfill remaining slots only if cross-source candidates were insufficient.
     for x, extra_srcs in deferred_by_diversity:
         is_t1 = (not _is_narrow_engineering(x)) and (
@@ -1544,7 +1606,7 @@ def _format_email_source(item):
 def _render_email_digest(items, stats, date_label):
     subject = f'Opportunity Radar｜个人情报简报｜{date_label}'
     fetched = stats.get('fetched', stats.get('article_count', 0))
-    funnel_data = email_funnel(items)
+    funnel_data = email_funnel(items, date_label=date_label)
     t1, t2 = funnel_data['t1'], funnel_data['t2']
     lines = [f'OPPORTUNITY RADAR · {date_label}', '=' * 64]
     if stats.get('sample_mode'):

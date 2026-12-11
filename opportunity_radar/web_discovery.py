@@ -159,9 +159,10 @@ def enabled_queries(config: dict) -> list[dict]:
             if q.get('enabled') and str(q.get('permission_status') or '') == 'approved']
 
 
-def source_objects(config: dict) -> list[Source]:
+def source_objects(config: dict, include_disabled: bool = False) -> list[Source]:
     out = []
-    for q in enabled_queries(config):
+    rows = (config.get('queries') or []) if include_disabled else enabled_queries(config)
+    for q in rows:
         qid = str(q.get('query_id') or '')
         if not qid:
             continue
@@ -172,7 +173,7 @@ def source_objects(config: dict) -> list[Source]:
         out.append(Source(
             source_id=f'search:{qid}', name=str(q.get('name') or qid), homepage=url, feed_url=url,
             access_method='official_api' if provider != 'google_news' else 'rss',
-            permission_status='approved', enabled=True, freshrss_feed_id='', source_type='search',
+            permission_status=str(q.get('permission_status') or 'approved'), enabled=bool(q.get('enabled')), freshrss_feed_id='', source_type='search',
             provenance_class='secondhand_report', canonical_domain=urllib.parse.urlparse(url).hostname or '',
             terms_url=str(q.get('terms_url') or _provider_terms(provider)),
             last_verified_at=str(q.get('last_verified_at') or ''),

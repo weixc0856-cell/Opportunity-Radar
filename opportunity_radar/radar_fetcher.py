@@ -26,7 +26,7 @@ PAYWALL_NOISE_PATTERNS = (
 )
 
 
-def clean_html_text(raw_html: str, max_chars: int = 1200) -> str:
+def clean_html_text(raw_html: str, max_chars: int = 4500) -> str:
     """Strip HTML tags, decode entities, trim paywall boilerplate, and break on sentence boundaries."""
     if not raw_html:
         return ''
@@ -84,6 +84,7 @@ def fetch_feed_articles(
     feed_url: str,
     cutoff_utc: datetime.datetime,
     timeout: int = 20,
+    max_chars: int = 4500,
 ) -> List[Article]:
     """Fetch a single RSS/Atom feed and return Article objects published after cutoff_utc."""
     if not feed_url:
@@ -142,8 +143,8 @@ def fetch_feed_articles(
         if pub_dt is None or pub_dt < cutoff_utc:
             continue
 
-        clean_content = clean_html_text(content_raw, max_chars=1200)
-        clean_desc = clean_html_text(summary_raw, max_chars=1200)
+        clean_content = clean_html_text(content_raw, max_chars=max_chars)
+        clean_desc = clean_html_text(summary_raw, max_chars=max_chars)
         clean_summary = clean_content if len(clean_content) > len(clean_desc) else clean_desc
         if len(clean_summary) < 40:
             continue
@@ -168,7 +169,7 @@ def fetch_feed_articles(
 
 def collect_direct_sources(
     sources: List[Any],
-    hours_lookback: int = 36,
+    hours_lookback: int = 168,
     max_workers: int = 8,
     timeout: int = 20,
 ) -> List[Article]:

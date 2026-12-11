@@ -528,7 +528,7 @@ def _render_html_email(items, stats, date_label):
     only high-signal T1 actionable cards, T2 one-liners, and a compact T3 folded count.
     """
     fetched = stats.get('fetched', stats.get('article_count', 0))
-    funnel_data = email_funnel(items)
+    funnel_data = email_funnel(items, date_label=date_label)
     t1, t2 = funnel_data['t1'], funnel_data['t2']
 
     def section(num, title, en=''):

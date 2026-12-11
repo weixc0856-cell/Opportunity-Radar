@@ -60,8 +60,8 @@ def _load_sources(path=None):
     extra = []
     try:
         from . import web_discovery, youtube_source
-        extra.extend(youtube_source.source_objects(youtube_source.load_config()))
-        extra.extend(web_discovery.source_objects(web_discovery.load_config()))
+        extra.extend(youtube_source.source_objects(youtube_source.load_config(), include_disabled=True))
+        extra.extend(web_discovery.source_objects(web_discovery.load_config(), include_disabled=True))
     except Exception:
         pass
     seen = {s.source_id for s in base if getattr(s, 'source_id', '')}
