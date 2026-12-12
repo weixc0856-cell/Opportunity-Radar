@@ -2,7 +2,7 @@
 
 本地优先的**个人情报站**：整合官方政策/统计、国际资深媒体与市场反响，输出中文情报简报
 （文本 + HTML + JSON），服务长线投资与个人低成本创业。FreshRSS 管理订阅，Python 从 Fever API
-取文章，LLM（生产走 Anthropic Messages 路由，本地 `llama-server` 为回滚）做结构化初筛，
+取文章，LLM（生产全本地走 `127.0.0.1:8080/v1` + `Qwen4-35B-A3B` MoE，内容不出本机）做结构化初筛，
 SQLite 保存证据与运行记录。原"商业机会/买方/验证"层保留为日报附录 D，只有经核实后才用于
 下游投资/创业建议。
 
@@ -34,8 +34,9 @@ SQLite 保存证据与运行记录。原"商业机会/买方/验证"层保留为
 5. 启动模型：`.\deploy\windows\start-model.ps1`（参数在脚本顶部；`-Foreground` 前台运行）。
    - 本地 LLM 只用 **8080** 一个端口。若 8080 已被正在开发的项目占用，脚本会等待并在日志 `reports\model-defer.log` 记录，不会另开端口或 kill 别人的进程。
    - 定时任务跑完后会停止自己启动的 llama-server，把 8080 释放给下一个使用者。
-   项目实例默认 **CPU-only**（`-ngl 0`，64K，约 19 GB 内存），实测 10–13 tok/s；
-   8 GB A750 留给 ComfyUI。GPU/MoE 分层模式在同一机器上实测约 0.8 tok/s，不要用于定时任务。
+   `start-model.ps1` 默认 `-DeviceMode auto`（64K，`--lazy-mode on`，`-t 8 -tb 16`，`--cache-idle-slots`）：
+   启动前自动检测 ComfyUI（8188/8189）未运行且 `Vulkan0` 空闲显存 ≥ 5500 MiB 时启用满血 Vulkan GPU-MoE（~15 tok/s，单日可轻松跑完 40 篇）；
+   若 ComfyUI 正在运行或显存不足，自动无感退回 CPU-only（-ngl 0，~8.8 tok/s，0 显存占用）。
 6. 试跑：`python -m opportunity_radar.cli --dry-run`。真实运行：`.\deploy\windows\run-digest.ps1`。
 7. 注册每日任务：`.\deploy\windows\install-task.ps1`。
 8. 测试：`.\.venv\Scripts\python.exe -m unittest discover -s tests`。
@@ -43,7 +44,7 @@ SQLite 保存证据与运行记录。原"商业机会/买方/验证"层保留为
 ## 数据流
 
 ```
-FreshRSS ──Fever API──> articles ──> LLM（Anthropic 路由 / 本地 llama-server 回滚）
+FreshRSS ──Fever API──> articles ──> LLM（本地 llama-server Qwen4-35B-A3B，数据不出本机）
                                         │
                          analyses / analysis_sections
                                         │
@@ -184,7 +185,7 @@ python tools/eval_numeric_tools.py      # 识别器对比，需安装 recognizer
 N0 处理标题与系统持有的完整 RSS 正文（正文抓取关闭），输出段落/句子 ID、全文偏移与原始 HTML 偏移；
 N1 输出原子候选（类型、原始表达、全文位置、数量级/单位/币种分离）和复合表达组
 （range / from_to / increase_decrease / comparison / temporal_comparison）。
-N2 用本地 Qwen3-30B-A3B 先判定候选的经济相关性（economic / non_economic / uncertain），
+N2 用本地 Qwen4-35B-A3B 先判定候选的经济相关性（economic / non_economic / uncertain），
 再判定主体/指标/主张状态；subject 的文档内缩写、部分 predicate 和 bounded amount 有确定性
 规范化；N3 判定水平/变化/比较/区间等关系并对每个 claim_value 给出处置，期间可由同句或标题同月
 确定性补齐；rate/change、period_change 与缺失候选有提示词、程序纠正和一次覆盖重试。两者输出

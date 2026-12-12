@@ -1,16 +1,25 @@
-﻿param(
-  [string]$ModelPath = "D:\AI\models\Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf",
-  [string]$ServerExe = "D:\AI\bin-sycl\llama-server.exe",
+param(
+  [string]$ModelPath = "D:\AI\models\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  [string]$ServerExe = "D:\AI\bin\llama-server.exe",
   [int]$Port = 8080,
-  [string]$Device = "SYCL0",
-  # The project instance is CPU-only by contract (D:\AI\CLAUDE.md): the 8 GB A750 is
-  # reserved for ComfyUI, and the GPU/MoE split measured ~0.8 tok/s at 64K on 2026-11-03.
-  # CPU-only keeps the 30B MoE at 3B active parameters and does not touch the card.
+  [string]$Device = "Vulkan0",
+  [string]$Alias = "Qwen4-35B-A3B",
+  # Adaptive GPU/CPU mode (2026-12-12):
+  #   - auto (default): uses Vulkan GPU-MoE (-ngl 99, ~15 tok/s) when ComfyUI (8188/8189)
+  #     is NOT listening AND Vulkan0 reports >= 5500 MiB free VRAM; otherwise automatically
+  #     falls back to CPU-only (-ngl 0, ~8.8 tok/s, 0 VRAM) so ComfyUI never OOMs.
+  #   - gpu / cpu: force mode explicitly; passing -GpuLayers >= 0 also overrides.
+  [ValidateSet('auto','gpu','cpu')]
+  [string]$DeviceMode = "auto",
+  [int[]]$ComfyPorts = @(8188, 8189),
+  [int]$MinFreeVramMiB = 5500,
   [int]$ContextSize = 65536,
-  [int]$BatchSize = 256,
-  [int]$UBatchSize = 128,
-  [int]$GpuLayers = 0,
+  [int]$BatchSize = 0,
+  [int]$UBatchSize = 0,
+  [int]$GpuLayers = -1,
   [int]$CpuMoeLayers = 0,
+  [int]$Threads = 8,
+  [int]$ThreadsBatch = 16,
   [string]$ApiKey = "",
   [int]$TimeoutSeconds = 600,
   # Single-port policy: the project owns 8080 while it runs. This launcher waits for the
@@ -120,34 +129,85 @@ if ($listener -gt 0) {
   exit 0
 }
 
-$alias = [System.IO.Path]::GetFileNameWithoutExtension($ModelPath)
+if (-not $Alias) {
+  $Alias = [System.IO.Path]::GetFileNameWithoutExtension($ModelPath)
+}
 $outLog = Join-Path $logDir "llama-server.log"
 $errLog = Join-Path $logDir "llama-server.err.log"
 
-# The project instance follows D:\AI\CLAUDE.md: CPU-only, 64K context, 256/128 batch.
-# `-ngl 0` leaves the A750 free for ComfyUI; KV quantisation is only useful on the GPU
-# path, so it is added only when the caller explicitly asks for GPU layers.
-# CORS is limited to the local server itself; the API key is required for every request.
+function Get-VulkanFreeVramMiB([string]$ExePath, [string]$DevName) {
+  try {
+    $lines = & $ExePath --list-devices 2>&1
+    foreach ($line in $lines) {
+      $text = [string]$line
+      if ($text -match ([regex]::Escape($DevName) + ':.*?\(\d+\s*MiB,\s*(\d+)\s*MiB\s+free\)')) {
+        return [int]$matches[1]
+      }
+    }
+  } catch { }
+  return -1
+}
+
+function Resolve-EffectiveGpuLayers {
+  if ($GpuLayers -ge 0) {
+    Write-Host "Device mode: explicit -GpuLayers $GpuLayers"
+    return $GpuLayers
+  }
+  if ($DeviceMode -eq 'cpu') {
+    Write-Host "Device mode: forced CPU-only (-ngl 0)"
+    return 0
+  }
+  if ($DeviceMode -eq 'gpu') {
+    Write-Host "Device mode: forced Vulkan GPU-MoE (-ngl 99)"
+    return 99
+  }
+  $comfyBusy = Get-NetTCPConnection -LocalPort $ComfyPorts -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($comfyBusy) {
+    Write-Host "Device mode [auto]: ComfyUI port $($comfyBusy.LocalPort) is active (pid $($comfyBusy.OwningProcess)); falling back to CPU-only (-ngl 0)"
+    return 0
+  }
+  $freeMiB = Get-VulkanFreeVramMiB -ExePath $ServerExe -DevName $Device
+  if ($freeMiB -ge $MinFreeVramMiB) {
+    Write-Host "Device mode [auto]: ComfyUI idle and $Device has ${freeMiB} MiB free (>= ${MinFreeVramMiB} MiB); using Vulkan GPU-MoE (-ngl 99)"
+    return 99
+  }
+  Write-Host "Device mode [auto]: $Device free VRAM is ${freeMiB} MiB (< ${MinFreeVramMiB} MiB); falling back to CPU-only (-ngl 0)"
+  return 0
+}
+
+$EffectiveGpuLayers = Resolve-EffectiveGpuLayers
+$EffectiveBatch = if ($BatchSize -gt 0) { $BatchSize } elseif ($EffectiveGpuLayers -gt 0) { 512 } else { 256 }
+$EffectiveUBatch = if ($UBatchSize -gt 0) { $UBatchSize } elseif ($EffectiveGpuLayers -gt 0) { 256 } else { 128 }
+
+# Adaptive Qwen4-35B-A3B launch (2026-12-12):
+#   - 64K context, -t 8 -tb 16 (aligned to i7-13700K 8 P-cores), --lazy-mode on (saves
+#     11.5 GB RAM + 5-15s fast load), --cache-idle-slots (reuses V10 system prompt across
+#     all sequential articles: ~95% prompt cache hit).
+#   - GPU-MoE path offloads experts + Engram table to CPU RAM and quantises KV to q8_0.
+#   - CORS is limited to the local server itself; the API key is required for every request.
 $serverArgs = @(
   '-m', $ModelPath,
   '--host', '127.0.0.1',
   '--port', "$Port",
-  '-dev', $Device,
-  '-ngl', "$GpuLayers",
+  '-ngl', "$EffectiveGpuLayers",
   '-c', "$ContextSize",
   '--parallel', '1',
-  '-b', "$BatchSize",
-  '-ub', "$UBatchSize",
+  '-b', "$EffectiveBatch",
+  '-ub', "$EffectiveUBatch",
+  '-t', "$Threads",
+  '-tb', "$ThreadsBatch",
   '-fa', 'on',
+  '--lazy-mode', 'on',
+  '--cache-idle-slots',
   '--metrics',
   '--jinja',
   '--reasoning', 'off',
-  '--alias', "$alias,default",
+  '--alias', "$Alias,default",
   '--api-key', $ApiKey,
   '--cors-origins', "http://127.0.0.1:$Port,http://localhost:$Port"
 )
-if ($GpuLayers -gt 0) {
-  $serverArgs += @('-ctk', 'q8_0', '-ctv', 'q8_0')
+if ($EffectiveGpuLayers -gt 0) {
+  $serverArgs += @('-dev', $Device, '--cpu-moe', '-ot', 'per_layer_token_embd=CPU', '-ctk', 'q8_0', '-ctv', 'q8_0')
 }
 if ($CpuMoeLayers -gt 0) { $serverArgs += @('--n-cpu-moe', "$CpuMoeLayers") }
 
