@@ -1,4 +1,5 @@
-﻿$ErrorActionPreference = "Continue"
+﻿param([switch]$RetryOnly)
+$ErrorActionPreference = "Continue"
 $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Set-Location $ProjectRoot
 $logDir = Join-Path $ProjectRoot "reports"
@@ -9,18 +10,12 @@ function Write-RunLog([string]$Message) {
   [IO.File]::AppendAllText($runLog, "[$(Get-Date -Format o)] $Message`r`n", $utf8)
 }
 
-# The task's ExecutionTimeLimit is 180 minutes and a TerminateProcess kill runs no `finally`
-# block. Every wait below therefore has an explicit ceiling, and the ceilings sum to less than
-# the task limit, so a stuck phase fails loudly here instead of vanishing at 11:00.
-#   600 (docker engine) + 2400 (model) + 900 (sources) + 6300 (cli) = 10200 s < 10800 s
-# The CLI gets the largest share on purpose: a cold CPU-only run measured 55 minutes for 19
-# analyses alone (2026-11-08) before the post-analysis pipeline. A 3600 s ceiling killed that
-# run while it was still working, which is a worse failure than a late report.
+# Five-hour scheduler limit includes startup and CLI.
+. (Join-Path $PSScriptRoot 'comfy-gate.ps1')
 $DockerWaitSeconds     = 600
-$ModelPortWaitSeconds  = 1800   # start-model gives up on a busy 8080 by itself, before its ceiling
-$ModelTimeoutSeconds   = 2400   # 1800 s of port wait + 600 s for a cold model load
+$ModelTimeoutSeconds   = 900
 $SourcesTimeoutSeconds = 900
-$CliTimeoutSeconds     = 6300
+$CliTimeoutSeconds     = 10800
 
 function Test-DockerEngine {
   # `docker info` reaches the engine, not just the CLI. cmd preserves the native exit code.
@@ -82,15 +77,6 @@ function Get-EnvValue([string]$Key) {
   return ""
 }
 
-function Test-LocalLlmEndpoint([string]$BaseUrl) {
-  # Only the local llama-server on 8080 is started by this launcher. Any other base URL (the
-  # cc-switch proxy on 15721, or a hosted endpoint) is somebody else's process to run.
-  try { $parsed = [Uri]$BaseUrl } catch { return $false }
-  if (-not $parsed.IsAbsoluteUri) { return $false }
-  $hostName = $parsed.Host.ToLower()
-  return ((($hostName -eq '127.0.0.1') -or ($hostName -eq 'localhost')) -and ($parsed.Port -eq 8080))
-}
-
 function Invoke-ChildScript {
   # Child output goes to files, never through a pipeline. PowerShell passes inheritable pipe
   # handles down to grandchildren, so a llama-server started inside start-model.ps1 kept the
@@ -132,6 +118,15 @@ function Invoke-ChildScript {
   return [pscustomobject]@{ exit = $exitCode; timed_out = $false; seconds = [int]$watch.Elapsed.TotalSeconds }
 }
 
+$retryFile = Join-Path $logDir 'gpu-retry.date'
+$today = Get-Date -Format yyyy-MM-dd
+if ($RetryOnly -and (Read-SharedText $retryFile) -ne $today) { exit 0 }
+$launcher = [IO.File]::Open((Join-Path $logDir 'digest.gate'), 'OpenOrCreate', 'ReadWrite', 'None')
+if (!$launcher) { throw 'Another digest launcher is active' }
+if ($RetryOnly -and (Read-SharedText $retryFile) -ne $today) { $launcher.Dispose(); exit 0 }
+[IO.File]::Delete($retryFile)
+$gate = $null
+$startedModel = $false
 $runId = [guid]::NewGuid().ToString('N').Substring(0,8)
 $markerPath = Join-Path $logDir "launcher-inflight.json"
 $phase = 'start'
@@ -175,22 +170,37 @@ try {
   if ($dockerOut) { Write-RunLog "docker compose up -d`r`n$dockerOut" }
   if ($LASTEXITCODE -ne 0) { $stepExit = $LASTEXITCODE; throw "docker compose up -d failed with exit code $LASTEXITCODE" }
 
-  # Start the local llama-server only when the configured analyzer is the local one. When
-  # OR_LLM_BASE_URL points elsewhere (the cc-switch proxy, or a hosted endpoint), loading a
-  # 19 GB local model is pointless work and can delay the run by minutes.
   $phase = 'model'
-  $llmBaseUrl = Get-EnvValue 'OR_LLM_BASE_URL'
-  if ($llmBaseUrl -and -not (Test-LocalLlmEndpoint $llmBaseUrl)) {
-    Write-RunLog "analyzer endpoint is external ($llmBaseUrl); not starting llama-server"
+  $env:OR_LLM_BASE_URL = 'http://127.0.0.1:8080/v1'
+  $env:OR_LLM_API_STYLE = 'openai'
+  $env:OR_MODEL_AUTOSTART = '0'
+  # Opt in only for this scheduled process, not offline renders or unit tests.
+  $env:OR_EDITOR_ENABLED = '1'
+  $env:NO_PROXY = "127.0.0.1,localhost,$env:NO_PROXY"
+  try {
+    $existing = Get-LocalQwen
+    $gate = Enter-ComfyGate
+    if (!(Request-ComfyRelease -Reuse:$([bool]$existing))) { throw 'ComfyUI has running or pending jobs' }
+  } catch {
+    $stepExit = 75
+    throw "GPU preflight: $($_.Exception.Message); this run is deferred"
+  }
+  if ($existing) {
+    Write-RunLog "Reusing local llama-server ($existing)"
   } else {
+    $startedModel = $true
+    $launchTime = Get-Date
     $modelScript = Join-Path $ProjectRoot "deploy\windows\start-model.ps1"
     $model = Invoke-ChildScript -Name 'start-model' -ScriptPath $modelScript `
-      -ExtraArgs "-MaxWaitSeconds $ModelPortWaitSeconds" -TimeoutSeconds $ModelTimeoutSeconds
+      -ExtraArgs "-MaxWaitSeconds 0 -DeviceMode coordinated -Alias qwen4" -TimeoutSeconds $ModelTimeoutSeconds
     if ($model.timed_out) { $stepExit = 124; throw "start-model did not return within ${ModelTimeoutSeconds}s" }
-    if ($model.exit -eq 75) { $stepExit = 75; throw "port 8080 stayed busy for ${ModelPortWaitSeconds}s; this run is deferred (see reports\model-defer.log)" }
+    if ($model.exit -eq 75) { $stepExit = 75; throw 'GPU or port 8080 unavailable; this run is deferred' }
     if ($model.exit -ne 0) { $stepExit = $model.exit; throw "local llama-server failed to start with exit code $($model.exit)" }
   }
 
+  $env:OR_LLM_MODEL = if ($existing) { $existing } else { Get-LocalQwen }
+  if (!$env:OR_LLM_MODEL) { throw 'Local Qwen unavailable' }
+  Write-RunLog "Local model: $env:OR_LLM_MODEL on 8080"
   # Approved non-RSS sources, each into its own database, before the CLI reads them.
   # A source failure is recorded and the digest continues: an outage must stay visible,
   # not become a quiet day of RSS news, and it must not silently block the digest either.
@@ -251,26 +261,34 @@ catch {
   if ($stepExit -ne 0) { $code = $stepExit } else { $code = 1 }
 }
 finally {
-  # Single-port policy: stop only the llama-server this run started, so 8080 is free again
-  # for the project. The pid file is written by start-model.ps1 and its process carries
-  # --api-key; a project server does not, so it can never be killed by this cleanup.
-  $modelPidFile = Join-Path $ProjectRoot "reports\llama-server.pid"
-  if (Test-Path $modelPidFile) {
-    $modelPid = 0
-    [void][int]::TryParse(((Get-Content $modelPidFile -Raw).Trim()), [ref]$modelPid)
-    if ($modelPid -gt 0) {
-      $modelProc = Get-Process -Id $modelPid -ErrorAction SilentlyContinue
-      if ($modelProc -and $modelProc.ProcessName -eq 'llama-server') {
-        $modelCmd = [string](Get-CimInstance Win32_Process -Filter "ProcessId=$modelPid" -ErrorAction SilentlyContinue).CommandLine
-        if ($modelCmd -like '*--api-key*') {
-          Stop-Process -Id $modelPid -Force -ErrorAction SilentlyContinue
-          Write-RunLog "stopped llama-server pid $modelPid; port released"
+  try {
+    # Single-port policy: stop only the llama-server this run started, so 8080 is free again
+    # for the project. The pid file is written by start-model.ps1 and its process carries
+    # --api-key; a project server does not, so it can never be killed by this cleanup.
+    $modelPidFile = Join-Path $ProjectRoot "reports\llama-server.pid"
+    if ($startedModel -and (Test-Path $modelPidFile) -and (Get-Item $modelPidFile).LastWriteTime -ge $launchTime) {
+      $modelPid = 0
+      [void][int]::TryParse(((Get-Content $modelPidFile -Raw).Trim()), [ref]$modelPid)
+      if ($modelPid -gt 0) {
+        $modelProc = Get-Process -Id $modelPid -ErrorAction SilentlyContinue
+        if ($modelProc -and $modelProc.StartTime -ge $launchTime -and $modelProc.ProcessName -eq 'llama-server') {
+          $modelCmd = [string](Get-CimInstance Win32_Process -Filter "ProcessId=$modelPid" -ErrorAction SilentlyContinue).CommandLine
+          if ($modelCmd -like '*--api-key*') {
+            Stop-Process -InputObject $modelProc -Force -ErrorAction Stop
+            [void]$modelProc.WaitForExit(10000)
+            Write-RunLog "stopped llama-server pid $modelPid; port released"
+          }
         }
       }
+      Remove-Item -Path $modelPidFile -Force -ErrorAction SilentlyContinue
     }
-    Remove-Item -Path $modelPidFile -Force -ErrorAction SilentlyContinue
+  } finally { if ($gate) { $gate.Dispose() } }
+  if ($phase -eq 'model' -and $stepExit -eq 75) {
+    [IO.File]::WriteAllText($retryFile, $today)
+    Write-RunLog 'GPU deferred; eligible for remaining scheduled retries today'
   }
   Write-RunLog ("Finished Opportunity Radar with exit code {0} (run {1}, phase {2})" -f $code, $runId, $phase)
   Remove-Item -Path $markerPath -ErrorAction SilentlyContinue
+  $launcher.Dispose()
 }
 exit $code

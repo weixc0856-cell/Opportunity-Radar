@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import argparse, hashlib, json, logging, os, re, sqlite3, sys
 from pathlib import Path
 from .config import Settings, load_scoring, parse_backoff
-from .digest import render_digest, empty_reason, split_report
+from .digest import render_digest, empty_reason, split_report, _cloud_usage_note
 from .email_sender import send_email, send_email_detailed, parse_recipients
 from .freshrss_client import FreshRSSClient, ordered_feed_ids
 from .render_html import render_html
@@ -160,7 +160,7 @@ def _stats(items,fetched=0,new=0,queued=0,analyzed=0,failed=0,skipped=0,threshol
     st['empty_reason']=empty_reason(st); return st
 
 def _validate_report(subject,body,html,items=None,stats=None):
-    if not subject or ('执行摘要' not in body and '今日认知主线' not in body) or '<html' not in html.lower():
+    if not subject or not any(label in body for label in ('执行摘要', '今日导读', '今日认知主线')) or '<html' not in html.lower():
         raise ValueError('report validation failed; keeping the previous report')
     # Every number printed in the report must come from the records it renders. Recompute
     # the status counts here rather than trusting a value passed alongside them.
@@ -385,7 +385,7 @@ def _alert(store,s,reason):
 def _needs_reanalysis(article, previous_meta, current_model, *, reanalyze_on_model_change=False):
     """Return True when an already-analyzed article must be re-analyzed.
 
-    Content updates (url/title/summary) and prompt changes always trigger re-analysis.
+    Content updates always trigger re-analysis. Only a pinned editorial migration can reuse a prompt.
     Switching between local and external models skips re-analyzing unchanged articles
     unless reanalyze_on_model_change=True.
     """
@@ -394,6 +394,14 @@ def _needs_reanalysis(article, previous_meta, current_model, *, reanalyze_on_mod
     current_hash=analysis_input_hash(article.url,article.title,article.summary,current_model)
     if prev_hash==current_hash:
         return False
+    # Only this reviewed v10 -> v11 pair shares the extraction schema. Keep the
+    # original provenance; do not invalidate reviews or replay the backlog for style.
+    if (PROMPT_VERSION, PROMPT_HASH) == ('11', 'c1dd7b1756a0') and meta.get('prompt_hash') == '95b2bc2166d8':
+        old_model = meta.get('model')
+        if old_model and (not reanalyze_on_model_change or old_model == current_model):
+            if prev_hash == analysis_input_hash(article.url, article.title, article.summary,
+                                                old_model, '10', meta['prompt_hash']):
+                return False
     if not reanalyze_on_model_change and prev_hash:
         prev_model=str(meta.get('model') or '')
         if prev_model and prev_model!=str(current_model or ''):
@@ -401,6 +409,41 @@ def _needs_reanalysis(article, previous_meta, current_model, *, reanalyze_on_mod
             if prev_hash==same_content_prev_model_hash:
                 return False
     return True
+
+
+def _direct_slice(candidates, existing, store, limit=20):
+    """Keep newest-first order within each pass, one slot per feed before seconds."""
+    if limit <= 0:
+        return []
+    seen = {a.url for a in existing}
+    selected = []
+    counts = Counter()
+    prior = store.analyzed_inputs(Store.key(a.url) for a in candidates)
+    fresh, changed, known = [], [], []
+    for article in candidates:
+        if article.url in seen:
+            continue
+        seen.add(article.url)
+        previous = prior.get(Store.key(article.url))
+        if previous is None:
+            fresh.append(article)
+        elif previous != (article.title, hashlib.sha256(article.summary.encode()).hexdigest()):
+            changed.append(article)
+        else:
+            known.append(article)
+    # Give corrections a chance even on a busy news day. Never raise the
+    # existing total or per-source caps.
+    for group in (changed + fresh, known):
+        for cap in (1, 2):
+            for article in group:
+                sid = getattr(article, 'source_id', '') or article.feed_id
+                if counts[sid] >= cap or article in selected:
+                    continue
+                counts[sid] += 1
+                selected.append(article)
+                if len(selected) >= limit:
+                    return selected
+    return selected
 
 
 def _filter_recent_articles(articles, max_age_days, now=None):
@@ -676,7 +719,10 @@ def _period_due_calendar(report_dir, prefix, unit):
     return now.year != last.year
 
 
-def _weekly_llm_caller(settings):
+def _weekly_llm_caller(settings, usage_log=None):
+    if getattr(settings, 'editor_model', ''):
+        from .editor import caller
+        return caller(settings, stage='weekly', usage_log=usage_log)
     if not (settings.llm_base_url and settings.llm_model):
         return None
     from .analyzer import LocalAnalyzer
@@ -702,9 +748,9 @@ def _weekly_llm_caller(settings):
     return _call
 
 
-def _write_period_report(settings, period):
+def _write_period_report(settings, period, usage_log=None):
     from . import period_report
-    llm_call = _weekly_llm_caller(settings) if period == 'weekly' else None
+    llm_call = _weekly_llm_caller(settings, usage_log) if period == 'weekly' else None
     try:
         report = period_report.build(settings.db_path, period, llm_call=llm_call)
     except Exception as exc:
@@ -721,12 +767,12 @@ def _write_period_report(settings, period):
             'synthesis_status': (report.get('synthesis') or {}).get('status', '')}
 
 
-def _maybe_period_reports(settings):
+def _maybe_period_reports(settings, usage_log=None):
     """Weekly on Sunday (weekday == 6) or when >= 7 days overdue; monthly/yearly on calendar boundaries."""
     written = []
     if datetime.now().weekday() == 6 or _period_due(settings.report_dir, 'weekly', 7):
         if _period_due(settings.report_dir, 'weekly', 1):
-            written.append(_write_period_report(settings, 'weekly'))
+            written.append(_write_period_report(settings, 'weekly', usage_log))
     if _period_due_calendar(settings.report_dir, 'monthly', 'month'):
         written.append(_write_period_report(settings, 'monthly'))
     if _period_due_calendar(settings.report_dir, 'yearly', 'year'):
@@ -864,16 +910,7 @@ def main(argv=None):
             from . import radar_fetcher
             direct_raw=radar_fetcher.collect_direct_sources(sources,hours_lookback=168,timeout=s.request_timeout)
             direct_in_window=filter_articles(direct_raw,win_start,win_end)
-            seen_urls={a.url for a in articles}
-            direct_selected=[]; per_source={}
-            for a in direct_in_window:
-                if a.url in seen_urls: continue
-                sid=getattr(a,'source_id',a.feed_id)
-                if per_source.get(sid,0)>=2: continue
-                per_source[sid]=per_source.get(sid,0)+1
-                seen_urls.add(a.url)
-                direct_selected.append(a)
-                if len(direct_selected)>=20: break
+            direct_selected = _direct_slice(direct_in_window, articles, store)
             if direct_selected:
                 articles.extend(direct_selected)
                 logging.info('Direct RSS collected: fetched=%d selected=%d',len(direct_raw),len(direct_selected))
@@ -902,6 +939,13 @@ def main(argv=None):
             logging.exception('Web discovery failed; continuing with the other sources')
             source_issues.append({'severity':'warning','code':'discovery_failed',
                                   'source_id':'discovery','message':f'{type(exc).__name__}: {exc}'})
+        # Do this after optional body retrieval. A headline repeated as the
+        # entire body cannot support a separate evidence-based analysis.
+        if getattr(s, 'editor_model', ''):
+            before = len(articles)
+            articles = [a for a in articles if (a.summary or '').strip()
+                        and (a.summary or '').strip() != (a.title or '').strip()]
+            logging.info('Skipped %d empty/title-only inputs before inference', before-len(articles))
         fetched=len(articles)
         if win_start or win_end:
             logging.info('Sample window %s..%s: pool=%d in_window=%d sampled=%d',
@@ -1033,18 +1077,28 @@ def main(argv=None):
                                     'pool':len(raw),'in_window':len(in_window),'sampled':len(articles)}
         attach_validation(store,items)
         subject,body=render_digest(items,stats)
+        cloud_usage = []
+        if not args.dry_run and pub != publication.HOLD and analyzed and getattr(s, 'editor_model', ''):
+            from .editor import caller, edit_brief
+            edit = caller(s, usage_log=cloud_usage)
+            if edit:
+                stats['edited_brief'], count = edit_brief(items, datetime.now().date().isoformat(), edit)
+                logging.info('Cloud editor accepted %d of %d lead stories (%s)', count,
+                             len(stats['edited_brief']['t1']), s.editor_model)
         # The email edition stops after the basis-of-preparation section; the appendices
         # are stored in SQLite and the archive instead of being mailed to every recipient.
-        email_body=render_digest(items,stats,include_appendix=False)[1]
         html=render_html(items,stats)
-        email_html=render_html(items,stats,include_appendix=False)
         if args.period=='auto' and not args.dry_run:
             # Periodic report generation must never abort daily publication or email delivery.
             try:
-                stats['period_reports']=_maybe_period_reports(s)
+                stats['period_reports']=_maybe_period_reports(s, cloud_usage)
             except Exception as exc:
                 logging.exception('Periodic report generation failed; continuing with daily publication')
                 stats['period_report_error']=f'{type(exc).__name__}: {exc}'
+        if cloud_usage:
+            stats['cloud_usage'] = cloud_usage
+        email_body=render_digest(items,stats,include_appendix=False)[1]
+        email_html=render_html(items,stats,include_appendix=False)
         store.update_run(rid,stage='rendering')
         archive_path,report_hash=_write(s.report_dir,subject,body,html,items=items,stats=stats,run_id=rid,
                                               email_body=email_body,email_html=email_html)
@@ -1097,7 +1151,10 @@ def main(argv=None):
             logging.info('No new content; digest not sent.')
             print(body); print(f'No new content; report saved to {out} but not emailed.'); return 0
         # Idempotency is about what the recipient saw: the emailed brief, not the local appendix.
-        key=hashlib.sha256(f'{subject}|{email_body}'.encode()).hexdigest()[:32]
+        # Billing metadata can vary on retries of the very same edition.
+        note = _cloud_usage_note(stats)
+        edition = email_body.removesuffix('\n' + note) if note else email_body
+        key=hashlib.sha256(f'{subject}|{edition}'.encode()).hexdigest()[:32]
         recipients=parse_recipients(s.email_to)
         already=store.sent_recipients(key)
         pending=[r for r in recipients if r.casefold() not in already]

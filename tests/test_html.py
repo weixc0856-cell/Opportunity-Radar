@@ -50,7 +50,7 @@ class ConflictBlockTests(unittest.TestCase):
 class EmailEditionTests(unittest.TestCase):
  def test_email_edition_has_no_appendix_cards(self):
   html=render_html([item()],stats(),'2026-10-20',include_appendix=False)
-  self.assertIn('今日认知主线',html)
+  self.assertIn('今日导读',html)
   self.assertNotIn('附录 A · 条目明细',html)
   self.assertNotIn('class="card"',html)
   self.assertIn('本地数据库',html)
@@ -121,18 +121,18 @@ class EmailPlainLanguageTests(unittest.TestCase):
   t1=rich_item('priority',title='VTKHDF 缺标准示例'); t1['analysis']['so_what']='可做开源转换脚本或技术教程。'
   t2=item('watch',60,title='沃尔玛接入 Muse'); t2['analysis']={'action_title':'沃尔玛接入 Muse','so_what':'巨头试水 AI 导购闭环。','relevance':'adjacent','actionability':'monitor'}
   html=self._html([t2,t1])
-  self.assertIn('深度信号',html); self.assertIn('商业与认知启示：',html)
+  self.assertIn('重点解读',html); self.assertIn('影响：',html)
   self.assertIn('可做开源转换脚本或技术教程。',html)
   self.assertIn('商业与经济速览',html); self.assertIn('巨头试水 AI 导购闭环。',html)
  def test_undeclared_line_is_labelled_in_chinese(self):
   html=self._html([rich_item('watch')])
-  self.assertIn('今日认知主线',html);self.assertNotIn('(undeclared)',html)
+  self.assertIn('今日导读',html);self.assertNotIn('(undeclared)',html)
  def test_event_in_two_mainlines_is_listed_once(self):
   it=themed_item(lines='international_news,technology_research',title='shared event',url='https://example.invalid/shared')
   it['analysis']['action_title']='shared event'
   it['analysis']['summary_zh']='一段与标题不同的摘要'
   html=self._html([it])
-  sec=html.split('深度信号')[1]
+  sec=html.split('重点解读')[1]
   self.assertEqual(sec.count('shared event'),1)
  def test_email_container_is_fluid_up_to_640(self):
   html=self._html([themed_item()])

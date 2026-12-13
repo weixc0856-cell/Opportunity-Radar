@@ -1384,20 +1384,92 @@ def _t1_insight(x):
     if so_what:
         return so_what
     comm = _clean_meta(a.get('commercial_signal'))
-    return comm or _implication(x)
+    return comm
 
 
-def _t2_brief_line(x):
+# Editorial safeguards for older analyses and occasional verbose model output.
+_OVERREACH = re.compile(r'确定性需求|硬截止日|不可协商|行业基准|行业标准已|所有依赖|结构性监管收紧|续命|新咽喉|逼近临界点|大概率将|最应切入|标志性节点|监管推动|需(?:要)?调整.{0,32}监管要求')
+
+
+def _located_lines(x):
+    facts = (x.get('analysis') or {}).get('facts') or []
+    return list(dict.fromkeys(line for f in facts if isinstance(f, dict) and f.get('status') == 'located'
+                              and (line := _clean_meta(f.get('text')))))
+
+
+def _email_copy(x, brief=False):
     a = x.get('analysis') or {}
-    headline = str(_clean_meta(a.get('action_title')) or x.get('title') or '').strip()
-    signal = str(
-        _clean_meta(a.get('so_what'))
-        or _clean_meta(a.get('summary_zh'))
-        or _clean_meta(a.get('commercial_signal'))
-    ).strip()
-    if not signal or signal == headline:
-        return headline, ''
-    return headline, signal
+    title = _clean_meta(a.get('action_title')) or str(x.get('title') or '').strip()
+    summary = _clean_meta(a.get('summary_zh'))
+    facts = _located_lines(x)
+    if facts:
+        # Prefer the statement that actually shares the headline's figures and terms.
+        # Keep its entire wording; a matching number alone is not corroboration.
+        def terms(text):
+            words = re.findall(r'\d+(?:\.\d+)?%?|[a-zA-Z]{3,}', text.lower())
+            return set(words + re.findall(r'(?=([\u4e00-\u9fff]{2}))', text))
+        title_terms = terms(title)
+
+        def overlap(text):
+            return len(title_terms & terms(text))
+
+        facts.sort(key=overlap, reverse=True)
+        if brief and (len(summary) > 88 or _OVERREACH.search(title) or len(title) > 44):
+            return facts[0], ''
+        if _OVERREACH.search(title) or len(title) > 44:
+            title = facts[0]
+    if summary == title:
+        summary = ''
+    # Use whole attributed statements. Never cut off a unit or qualification.
+    if facts and (not summary or len(summary) > (88 if brief else 140) or _OVERREACH.search(summary)):
+        alternatives = [f for f in facts if f != title and f not in title]
+        summary = next(iter(alternatives), '') if not brief or title not in facts else ''
+    if brief:
+        if not summary and not facts:
+            summary = _clean_meta(a.get('so_what')) or _clean_meta(a.get('commercial_signal'))
+        return title, summary if summary != title else ''
+    insight = _t1_insight(x)
+    label = '影响'
+    if (not insight or len(insight) > 100 or _OVERREACH.search(insight)
+            or insight in (title, summary)):
+        gaps = [g for g in a.get('gaps') or [] if isinstance(g, dict)]
+        insight = next((v for g in gaps if (v := _clean_meta(g.get('missing')))), '')
+        label = '待确认'
+    return title, summary, label, insight
+
+
+def _email_basis(x):
+    return {'summary': '据摘要', 'full_text': '据全文', 'title': '仅标题'}.get(x.get('evidence_level'), '')
+
+
+def _cloud_usage_note(stats):
+    rows = stats.get('cloud_usage') or []
+    if not rows:
+        return ''
+    stages = []
+    for stage, label in [('daily', '日报'), ('weekly', '周报')]:
+        count = sum(r['stage'] == stage for r in rows)
+        if count:
+            stages.append(f'{label} {count} 次')
+    totals = []
+    for key, label in [('input_tokens', '输入'), ('output_tokens', '输出'),
+                       ('cache_read_input_tokens', '缓存读'), ('cache_creation_input_tokens', '缓存写')]:
+        values = [r[key] for r in rows if r.get(key) is not None]
+        if key.startswith('cache_') and not sum(values):
+            continue
+        amount = f'{sum(values):,}' if values else '未知'
+        if 0 < len(values) < len(rows):
+            amount += '（部分未返回）'
+        totals.append(f'{label} {amount}')
+    return '云端 Token（' + ' · '.join(stages) + '）' + ' · '.join(totals)
+
+
+def _email_note(stats, data):
+    fetched = stats.get('fetched', stats.get('article_count', 0))
+    analyzed = stats.get('analyzed', stats.get('analyzed_count', 0))
+    deferred = f"因配额未纳入分发 {data['deferred_count']} 条。" if data['deferred_count'] else ''
+    return (f"本期获取 {fetched} 篇，新分析 {analyzed} 篇，邮件选入 {len(data['t1']) + len(data['t2'])} 条。"
+            f"{deferred}分析记录已归档至本地数据库。")
 
 
 def _is_stale_for_email(x, date_label=None, stale_days=14):
@@ -1436,31 +1508,39 @@ def _funnel_rank_key(x, date_label=None):
     )
 
 
+def _eligible_for_depth(x, date_label):
+    if _is_narrow_engineering(x) or _is_stale_for_email(x, date_label=date_label):
+        return False
+    return readiness_of(x) in ('decision', 'validation') or x.get('status') == 'priority'
+
+
 def email_funnel(items, t1_limit=3, t2_limit=5, max_per_source=2, date_label=None, cross_domain_target=2):
     """Three-tier funnel for the email edition: fresh AI/business/macro balance, zero empty-talk noise."""
     shown = _shown(items)
     reps, _siblings = group_by_event(shown)
     ranked = sorted(reps, key=lambda x: _funnel_rank_key(x, date_label=date_label))
-    deduped, extra_sources_list, merged_count = _dedupe_email_candidates(ranked)
+    # Reject weak inputs before merging so they cannot displace a usable sibling
+    # or be counted as an additional source.
+    eligible = []
+    for x in ranked:
+        if _is_email_noise(x) or x.get('evidence_level') in ('none', 'title'):
+            continue
+        version = str((x.get('meta') or {}).get('prompt_version') or '')
+        if version in ('10', '11') and not _located_lines(x):
+            continue
+        eligible.append(x)
+    deduped, extra_sources_list, merged_count = _dedupe_email_candidates(eligible)
     t1_raw, t2_raw = [], []
     source_counts = {}
     deferred_by_diversity = []
-    dropped_from_shown = merged_count
-
-    clean_candidates = []
-    for x, extra_srcs in zip(deduped, extra_sources_list):
-        if _is_email_noise(x):
-            dropped_from_shown += 1
-            continue
-        clean_candidates.append((x, extra_srcs))
+    dropped_from_shown = merged_count + len(ranked) - len(eligible)
+    clean_candidates = zip(deduped, extra_sources_list)
 
     # First pass: select T1 deep signals (strict priority/validation, fresh-first, source-capped).
     remaining = []
     for x, extra_srcs in clean_candidates:
         src_key = str(x.get('source_name') or '').strip().lower()
-        is_t1 = (not _is_narrow_engineering(x)) and (
-            readiness_of(x) in ('decision', 'validation') or x.get('status') == 'priority'
-        )
+        is_t1 = _eligible_for_depth(x, date_label)
         if is_t1 and len(t1_raw) < t1_limit:
             if max_per_source and src_key and source_counts.get(src_key, 0) >= max_per_source:
                 deferred_by_diversity.append((x, extra_srcs))
@@ -1511,9 +1591,7 @@ def email_funnel(items, t1_limit=3, t2_limit=5, max_per_source=2, date_label=Non
 
     # Backfill remaining slots only if cross-source candidates were insufficient.
     for x, extra_srcs in deferred_by_diversity:
-        is_t1 = (not _is_narrow_engineering(x)) and (
-            readiness_of(x) in ('decision', 'validation') or x.get('status') == 'priority'
-        )
+        is_t1 = _eligible_for_depth(x, date_label)
         if is_t1 and len(t1_raw) < t1_limit:
             t1_raw.append((x, extra_srcs))
         elif len(t2_raw) < t2_limit:
@@ -1523,17 +1601,13 @@ def email_funnel(items, t1_limit=3, t2_limit=5, max_per_source=2, date_label=Non
 
     t1 = []
     for idx, (x, extra_srcs) in enumerate(t1_raw, 1):
-        a = x.get('analysis') or {}
-        title = str(_clean_meta(a.get('action_title')) or x.get('title') or '').strip()
-        summary = str(_clean_meta(a.get('summary_zh')) or '').strip()
-        if summary == title:
-            summary = ''
+        title, summary, label, insight = _email_copy(x)
         t1.append({
             'kj': idx,
             'domain': _email_domain_label(x),
             'title': title,
             'summary': summary,
-            'insight': _t1_insight(x),
+            'insight': insight, 'label': label, 'basis': _email_basis(x),
             'readiness': readiness_of(x),
             'source': x.get('source_name', 'Unknown'),
             'extra_sources': extra_srcs,
@@ -1544,11 +1618,11 @@ def email_funnel(items, t1_limit=3, t2_limit=5, max_per_source=2, date_label=Non
 
     t2 = []
     for x, extra_srcs in t2_raw:
-        headline, signal = _t2_brief_line(x)
+        headline, signal = _email_copy(x, brief=True)
         t2.append({
             'domain': _email_domain_label(x),
             'headline': headline,
-            'signal': signal,
+            'signal': signal, 'basis': _email_basis(x),
             'source': x.get('source_name', 'Unknown'),
             'extra_sources': extra_srcs,
             'published': _pub_date_label(x),
@@ -1582,9 +1656,8 @@ def _email_headline(items, stats, funnel_data):
     carried = (analyzed == 0 and stats.get('skipped', 0) > 0)
     prefix = '本轮无新增分析，沿用最新结果；' if carried else ''
     if t1:
-        titles = '；'.join(x['title'].rstrip('。；！？;.') for x in t1[:2])
-        tail = f'（另附 {len(t2)} 条商业与经济速览）。' if t2 else '。'
-        return f'{prefix}今日焦点：{titles}{tail}'
+        topics = '、'.join(dict.fromkeys(x['domain'] for x in t1))
+        return f'{prefix}本期关注{topics}。另有 {len(t2)} 条速览。' if t2 else f'{prefix}本期关注{topics}。'
     if t2:
         return f'{prefix}今日无深度拆解条目，精选 {len(t2)} 条商业与经济信号。'
     if funnel_data['deferred_count']:
@@ -1594,6 +1667,8 @@ def _email_headline(items, stats, funnel_data):
 
 def _format_email_source(item):
     parts = [item['source']]
+    if item.get('basis'):
+        parts.append(item['basis'])
     if item.get('extra_sources'):
         parts[0] += f"（另见 {'、'.join(item['extra_sources'][:2])}）"
     if item.get('published'):
@@ -1606,7 +1681,7 @@ def _format_email_source(item):
 def _render_email_digest(items, stats, date_label):
     subject = f'Opportunity Radar｜个人情报简报｜{date_label}'
     fetched = stats.get('fetched', stats.get('article_count', 0))
-    funnel_data = email_funnel(items, date_label=date_label)
+    funnel_data = stats.get('edited_brief') or email_funnel(items, date_label=date_label)
     t1, t2 = funnel_data['t1'], funnel_data['t2']
     lines = [f'OPPORTUNITY RADAR · {date_label}', '=' * 64]
     if stats.get('sample_mode'):
@@ -1614,18 +1689,20 @@ def _render_email_digest(items, stats, date_label):
     disclosed = disclosure(stats)
     if disclosed:
         lines += ['', f'【运行完整性提醒】{disclosed}']
-    lines += ['', f'今日认知主线：{_email_headline(items, stats, funnel_data)}']
+    lines += ['', f'今日导读：{_email_headline(items, stats, funnel_data)}']
 
     if t1:
-        lines += ['', '一、 深度信号（商业逻辑与认知破壁）']
+        lines += ['', '一、 重点解读']
         for item in t1:
             lines.append(f"  {item['kj']}. [{item['domain']}] {item['title']}")
             if item['summary']:
                 lines.append(f"     核心事实：{item['summary']}")
-            lines.append(f"     商业与认知启示：{item['insight']}（{_format_email_source(item)}）")
+            if item['insight']:
+                lines.append(f"     {item['label']}：{item['insight']}")
+            lines.append(f"     来源：{_format_email_source(item)}")
 
     if t2:
-        lines += ['', '二、 商业与经济速览（30 秒拓宽视野）']
+        lines += ['', ('二' if t1 else '一') + '、 商业与经济速览']
         for item in t2:
             loc = _format_email_source(item)
             if item['signal']:
@@ -1633,11 +1710,9 @@ def _render_email_digest(items, stats, date_label):
             else:
                 lines.append(f"  · {item['headline']}（{loc}）")
 
-    deferred_note = f"（含未纳入分发 {funnel_data['deferred_count']} 条）" if funnel_data['deferred_count'] else ''
-    lines += [
-        '',
-        f"注：本期扫描 {fetched} 篇信源，精选 {len(t1)} 条深度信号与 {len(t2)} 条行业速览，已自动过滤 {funnel_data['t3_count']} 篇无实质数据的峰会空谈、统计预告及品牌赞助噪音{deferred_note}；完整证据链已归档至本地数据库。",
-    ]
+    lines += ['', _email_note(stats, funnel_data)]
+    if note := _cloud_usage_note(stats):
+        lines.append(note)
     return subject, '\n'.join(lines)
 
 

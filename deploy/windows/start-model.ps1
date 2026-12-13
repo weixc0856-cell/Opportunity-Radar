@@ -3,13 +3,13 @@ param(
   [string]$ServerExe = "D:\AI\bin\llama-server.exe",
   [int]$Port = 8080,
   [string]$Device = "Vulkan0",
-  [string]$Alias = "Qwen4-35B-A3B",
+  [string]$Alias = "qwen4",
   # Adaptive GPU/CPU mode (2026-12-12):
   #   - auto (default): uses Vulkan GPU-MoE (-ngl 99, ~15 tok/s) when ComfyUI (8188/8189)
   #     is NOT listening AND Vulkan0 reports >= 5500 MiB free VRAM; otherwise automatically
   #     falls back to CPU-only (-ngl 0, ~8.8 tok/s, 0 VRAM) so ComfyUI never OOMs.
   #   - gpu / cpu: force mode explicitly; passing -GpuLayers >= 0 also overrides.
-  [ValidateSet('auto','gpu','cpu')]
+  [ValidateSet('auto','gpu','cpu','coordinated')]
   [string]$DeviceMode = "auto",
   [int[]]$ComfyPorts = @(8188, 8189),
   [int]$MinFreeVramMiB = 5500,
@@ -24,7 +24,7 @@ param(
   [int]$TimeoutSeconds = 600,
   # Single-port policy: the project owns 8080 while it runs. This launcher waits for the
   # project to release the port instead of starting a second LLM server on another port.
-  # The wait is capped well under the daily task's 180-minute ExecutionTimeLimit: an 8-hour
+  # The wait is capped well under the daily task's 300-minute ExecutionTimeLimit: an 8-hour
   # wait (the old 28800) could never complete, it only made the task look hung and then get
   # killed with no ending line in the log. Giving up at 70 minutes exits 75, which the
   # launcher records as "deferred port 8080" instead of a silent day.
@@ -107,7 +107,7 @@ if ($listener -gt 0) {
   }
   # A foreign llm-server (normally the project instance) owns the port. Wait for it to finish
   # and stop, rather than opening a second port or killing someone else's process.
-  Write-Defer "port $Port is held by pid $listener; deferring digest run. cmd=$cmd"
+  Write-Defer "port $Port is held by pid $listener; deferring digest run."
   $waited = 0
   while ($waited -lt $MaxWaitSeconds) {
     Start-Sleep -Seconds $PollSeconds
@@ -161,6 +161,15 @@ function Resolve-EffectiveGpuLayers {
     Write-Host "Device mode: forced Vulkan GPU-MoE (-ngl 99)"
     return 99
   }
+  if ($DeviceMode -eq 'coordinated') {
+    $freeMiB = Get-VulkanFreeVramMiB -ExePath $ServerExe -DevName $Device
+    if ($freeMiB -lt $MinFreeVramMiB) {
+      Write-Defer "GPU memory unavailable ($freeMiB MiB free); deferring local digest"
+      exit 75
+    }
+    Write-Host "Coordinated GPU-MoE on $Device ($freeMiB MiB free)"
+    return 99
+  }
   $comfyBusy = Get-NetTCPConnection -LocalPort $ComfyPorts -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($comfyBusy) {
     Write-Host "Device mode [auto]: ComfyUI port $($comfyBusy.LocalPort) is active (pid $($comfyBusy.OwningProcess)); falling back to CPU-only (-ngl 0)"
@@ -202,7 +211,7 @@ $serverArgs = @(
   '--metrics',
   '--jinja',
   '--reasoning', 'off',
-  '--alias', "$Alias,default",
+  '--alias', "$Alias,Qwen4-35B-A3B,default",
   '--api-key', $ApiKey,
   '--cors-origins', "http://127.0.0.1:$Port,http://localhost:$Port"
 )

@@ -27,7 +27,7 @@ from .digest import (REASON_LABEL, SOURCE_LABEL, MARKET_LABEL, WEIGHT_LABEL,
                      _next_step, _risk_rows, _verification_rows, _readiness_counts, _validation_rows,
                      VALIDATION_KIND_LABEL, VALIDATION_RESULT_LABEL,
                      intelligence_headline, intelligence_note, long_term_themes, INTEL_LEAD_LINES,
-                     email_funnel, _email_headline)
+                     email_funnel, _email_headline, _email_note, _cloud_usage_note)
 from .evidence import STATE_LABEL, STATE_MEANING, EVIDENCE_STATES
 from .intelligence_lines import INTELLIGENCE_LINE_LABEL, summarize
 from .lanes import LANE_LABEL, LANE_PROMISE
@@ -528,7 +528,7 @@ def _render_html_email(items, stats, date_label):
     only high-signal T1 actionable cards, T2 one-liners, and a compact T3 folded count.
     """
     fetched = stats.get('fetched', stats.get('article_count', 0))
-    funnel_data = email_funnel(items, date_label=date_label)
+    funnel_data = stats.get('edited_brief') or email_funnel(items, date_label=date_label)
     t1, t2 = funnel_data['t1'], funnel_data['t2']
 
     def section(num, title, en=''):
@@ -548,7 +548,7 @@ def _render_html_email(items, stats, date_label):
     parts = [
         f'<div style="background:{EM_NAVY};padding:22px 28px 18px;">'
         f'<div style="font-size:10.5px;letter-spacing:.28em;color:{EM_GOLD};font-weight:700;">OPPORTUNITY RADAR</div>'
-        f'<div style="font-size:22px;font-weight:800;color:#ffffff;margin:6px 0 4px;letter-spacing:-.01em;">商业、AI 创业与宏观认知内参</div>'
+        f'<div style="font-size:22px;font-weight:800;color:#ffffff;margin:6px 0 4px;letter-spacing:-.01em;">商业与科技简报</div>'
         f'<div style="font-size:12.5px;color:#aeb9cc;">{_e(date_label)}</div>'
         f'</div>',
         '<div style="padding:0 28px 24px;">',
@@ -568,12 +568,14 @@ def _render_html_email(items, stats, date_label):
     parts.append(
         f'<div style="margin:20px 0 8px;padding:14px 16px;background:{EM_WASH};border-left:4px solid {EM_GOLD};'
         f'font-size:14.5px;line-height:1.7;font-weight:600;color:{INK};">'
-        f'<span style="font-size:11px;letter-spacing:.08em;color:{EM_ACCENT};display:block;margin-bottom:4px;font-weight:700;">今日认知主线</span>'
+        f'<span style="font-size:11px;letter-spacing:.08em;color:{EM_ACCENT};display:block;margin-bottom:4px;font-weight:700;">今日导读</span>'
         f'{_e(headline)}</div>'
     )
 
     def source_meta_html(item):
         label = _e(item['source'])
+        if item.get('basis'):
+            label += ' · ' + _e(item['basis'])
         if item.get('extra_sources'):
             label += f'（另见 {_e("、".join(item["extra_sources"][:2]))}）'
         if item.get('published'):
@@ -581,7 +583,7 @@ def _render_html_email(items, stats, date_label):
         return label
 
     if t1:
-        parts.append(section('一', '深度信号', '商业逻辑与认知破壁'))
+        parts.append(section('一', '重点解读'))
         for item in t1:
             sum_html = (f'<div style="font-size:13.5px;color:{INK2};line-height:1.75;margin:6px 0 8px;">'
                         f'<strong style="color:{INK};">核心事实：</strong>{_e(item["summary"])}</div>'
@@ -591,14 +593,14 @@ def _render_html_email(items, stats, date_label):
                 f'<div style="font-size:15.5px;font-weight:800;color:{INK};line-height:1.45;margin-bottom:6px;">'
                 f'{item["kj"]}. [{_e(item["domain"])}] {_e(item["title"])}</div>'
                 f'{sum_html}'
-                f'<div style="font-size:13.5px;color:{INK2};line-height:1.7;background:{EM_WASH};padding:10px 12px;border-radius:4px;">'
-                f'<strong style="color:{INK};">商业与认知启示：</strong>{_e(item["insight"])}</div>'
+                + (f'<div style="font-size:13.5px;color:{INK2};line-height:1.7;background:{EM_WASH};padding:10px 12px;border-radius:4px;">'
+                f'<strong style="color:{INK};">{_e(item["label"])}：</strong>{_e(item["insight"])}</div>' if item['insight'] else '') +
                 f'<div style="font-size:11.5px;color:{MUTED};margin-top:8px;">来源：{source_meta_html(item)}{link_html(item["url"])}</div>'
                 f'</div>'
             )
 
     if t2:
-        parts.append(section('二' if t1 else '一', '商业与经济速览', '30 秒拓宽视野'))
+        parts.append(section('二' if t1 else '一', '商业与经济速览'))
         rows = []
         for item in t2:
             text_html = (f'<strong style="color:{INK};">{_e(item["headline"])}：</strong>{_e(item["signal"])}'
@@ -611,13 +613,13 @@ def _render_html_email(items, stats, date_label):
         parts.append('<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">'
                      + ''.join(rows) + '</table>')
 
-    deferred_note = f'（含未纳入分发 {funnel_data["deferred_count"]} 条）' if funnel_data['deferred_count'] else ''
     parts.append(
         f'<div style="margin-top:24px;padding-top:12px;border-top:1px solid {RULE};font-size:11.5px;color:{MUTED};line-height:1.65;">'
-        f'本期扫描 {_e(fetched)} 篇信源，精选 {len(t1)} 条深度信号与 {len(t2)} 条行业速览，'
-        f'已自动过滤 {funnel_data["t3_count"]} 篇无实质数据的峰会空谈、统计预告及品牌赞助噪音{deferred_note}；完整证据链已归档至本地数据库，可在管理台“日志与报告”查看。'
+        f'{_e(_email_note(stats, funnel_data))}'
         f'</div>'
     )
+    if note := _cloud_usage_note(stats):
+        parts.append(f'<div style="font-size:10px;color:{MUTED};line-height:1.5;">{_e(note)}</div>')
     parts.append('</div>')
 
     body_html = ''.join(parts)

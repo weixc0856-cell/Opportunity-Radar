@@ -2,7 +2,7 @@
 
 本地优先的**个人情报站**：整合官方政策/统计、国际资深媒体与市场反响，输出中文情报简报
 （文本 + HTML + JSON），服务长线投资与个人低成本创业。FreshRSS 管理订阅，Python 从 Fever API
-取文章，LLM（生产全本地走 `127.0.0.1:8080/v1` + `Qwen4-35B-A3B` MoE，内容不出本机）做结构化初筛，
+取文章，本机 Qwen4 在 `127.0.0.1:8080/v1` 做结构化初筛。定时任务还会将重点稿摘录和周报候选摘要经 15721 代理交给云端编辑。
 SQLite 保存证据与运行记录。原"商业机会/买方/验证"层保留为日报附录 D，只有经核实后才用于
 下游投资/创业建议。
 
@@ -32,11 +32,13 @@ SQLite 保存证据与运行记录。原"商业机会/买方/验证"层保留为
    `reviewed_at`、`freshrss_feed_id`，设 `enabled=true`。`python -m opportunity_radar.source_audit`
    检查登记完整性。
 5. 启动模型：`.\deploy\windows\start-model.ps1`（参数在脚本顶部；`-Foreground` 前台运行）。
-   - 本地 LLM 只用 **8080** 一个端口。若 8080 已被正在开发的项目占用，脚本会等待并在日志 `reports\model-defer.log` 记录，不会另开端口或 kill 别人的进程。
+   - 逐篇分析只用本机 8080 的 llama-server。优先复用已有的 `qwen4` 或 `Qwen4-35B-A3B`，已有服务沿用原设备配置。新启动的服务使用 `qwen4` 和 Vulkan GPU-MoE，至少需要 5500 MiB 空闲显存。CLI 上限 3 小时，计划任务上限 5 小时。
+   - 日报与 Local-Drama-Studio 使用同一 Windows 用户，通过 `%USERPROFILE%\pause_comfyui.lock.gate` 的文件句柄互斥。两边可统一设置环境变量 `COMFYUI_PAUSE_LOCK_FILE`，程序会追加 `.gate`。该文件可以常驻。直接从 ComfyUI 网页提交的任务不受锁控制。
+   - 每次启动仅检查一次 8188 和 8189 的运行及等待队列。全部空闲且需要加载模型时才请求 `/free`。队列忙、端口不兼容或显存不足时，释放锁并写入 `reports/gpu-retry.date`。初筛不会转用外部代理或启动纯 CPU 模型。
+   - 默认 06:00 主任务，06:15、06:30、07:00、08:00、09:00、10:00 由 `OpportunityRadarDailyGpuRetry` 检查当天延期标记。只有模型准备阶段延期才会补跑。没有标记时直接退出，最后一次仍忙则当天跳过。日志见 `reports/scheduler-run.log`。
+   - 定时入口 `run-digest.ps1` 设置 `OR_EDITOR_ENABLED=1`。在本地 .env 单独配置 `OR_EDITOR_MODEL`、`OR_EDITOR_API_KEY`。最多三条重点稿合并发送来源、日期、已定位事实与引文片段给 `127.0.0.1:15721/v1` 的 Anthropic 兼容代理，周报发送最多 40 条日期、来源、证据等级、标题与摘要。云端可能计费。校验不通过的重点稿保留本地版本，周报失败走确定性报告。要关闭编辑调用可留空 `OR_EDITOR_MODEL`，周报将使用本地模型。
    - 定时任务跑完后会停止自己启动的 llama-server，把 8080 释放给下一个使用者。
-   `start-model.ps1` 默认 `-DeviceMode auto`（64K，`--lazy-mode on`，`-t 8 -tb 16`，`--cache-idle-slots`）：
-   启动前自动检测 ComfyUI（8188/8189）未运行且 `Vulkan0` 空闲显存 ≥ 5500 MiB 时启用满血 Vulkan GPU-MoE（~15 tok/s，单日可轻松跑完 40 篇）；
-   若 ComfyUI 正在运行或显存不足，自动无感退回 CPU-only（-ngl 0，~8.8 tok/s，0 显存占用）。
+   - 日报显式传入 `-DeviceMode coordinated`。单独手动执行 `start-model.ps1` 时，默认的 `auto` 模式仍允许使用 CPU。
 6. 试跑：`python -m opportunity_radar.cli --dry-run`。真实运行：`.\deploy\windows\run-digest.ps1`。
 7. 注册每日任务：`.\deploy\windows\install-task.ps1`。
 8. 测试：`.\.venv\Scripts\python.exe -m unittest discover -s tests`。
@@ -163,7 +165,7 @@ python -m opportunity_radar.verify --db <库> --audit            # 哪些检查�
 python -m opportunity_radar.verify --db <库> --conflicts        # 记录到的冲突，双方数值与依据
 ```
 
-生产分析器使用 `prompts/analyst_v7.md`（`OR_PROMPT_PATH`）。v6 文件保留仅用于回滚；
+生产分析器通过 `OR_PROMPT_PATH` 选择 `prompts/analyst_v11.md`，上一版为 v10。
 `tools/shadow_v7.py` 已改为 V6/V7 对照工具，不再是第二套生产版本。N0–N5 与 `verify` 通过
 统一管线接入每日运行；`verified` 只表示主张与其证据一致，不等于事实为真。
 
