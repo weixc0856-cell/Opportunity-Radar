@@ -382,6 +382,27 @@ def _alert(store,s,reason):
     except Exception:
         logging.exception('Failed to send alert email'); return False
 
+def _needs_reanalysis(article, previous_meta, current_model, *, reanalyze_on_model_change=False):
+    """Return True when an already-analyzed article must be re-analyzed.
+
+    Content updates (url/title/summary) and prompt changes always trigger re-analysis.
+    Switching between local and external models skips re-analyzing unchanged articles
+    unless reanalyze_on_model_change=True.
+    """
+    meta=previous_meta if isinstance(previous_meta,dict) else {}
+    prev_hash=meta.get('input_hash')
+    current_hash=analysis_input_hash(article.url,article.title,article.summary,current_model)
+    if prev_hash==current_hash:
+        return False
+    if not reanalyze_on_model_change and prev_hash:
+        prev_model=str(meta.get('model') or '')
+        if prev_model and prev_model!=str(current_model or ''):
+            same_content_prev_model_hash=analysis_input_hash(article.url,article.title,article.summary,prev_model)
+            if prev_hash==same_content_prev_model_hash:
+                return False
+    return True
+
+
 def _filter_recent_articles(articles, max_age_days, now=None):
     """Drop stale FreshRSS items on normal daily runs so multi-week archive edits cannot hijack today's brief."""
     if not max_age_days or max_age_days <= 0:
@@ -899,12 +920,11 @@ def main(argv=None):
             key=Store.key(a.url)
             src=source_for_article(a,source_by_feed,source_by_id)
             was_analyzed=store.analyzed(key)
-            previous_input_hash=store.analysis_input_hash(key) if was_analyzed else None
-            current_input_hash=analysis_input_hash(a.url,a.title,a.summary,s.llm_model)
+            previous_meta=store.analysis_meta(key) if was_analyzed else {}
             new_count+=store.save_article(a,key,source_id=getattr(src,'source_id',''))
-            if was_analyzed and previous_input_hash==current_input_hash:
+            if was_analyzed and not _needs_reanalysis(a,previous_meta,s.llm_model,reanalyze_on_model_change=s.reanalyze_on_model_change):
                 skipped+=1; continue
-            if was_analyzed and previous_input_hash!=current_input_hash:
+            if was_analyzed:
                 updated_count+=1
                 logging.info('Source content changed; re-analyzing and invalidating stale review: %s',a.url)
                 store.invalidate_review(key)

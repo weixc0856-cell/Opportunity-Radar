@@ -83,6 +83,35 @@ class RadarFetcherTests(unittest.TestCase):
         self.assertEqual([a.title for a in kept], ['fresh', 'undated'])
         self.assertEqual(len(_filter_recent_articles([fresh, stale], max_age_days=0, now=now)), 2)
 
+    def test_needs_reanalysis_skips_model_only_switch_by_default(self):
+        from opportunity_radar.analyzer import analysis_input_hash
+        from opportunity_radar.cli import _needs_reanalysis
+
+        art = SimpleNamespace(
+            url='https://example.invalid/post',
+            title='Grid AI Pilot',
+            summary='Utilities cut peak congestion by 18% across 12 substations.',
+        )
+        prev_meta = {
+            'model': 'claude-sonnet-5',
+            'input_hash': analysis_input_hash(art.url, art.title, art.summary, 'claude-sonnet-5'),
+        }
+        # Same model & content -> skip
+        self.assertFalse(_needs_reanalysis(art, prev_meta, 'claude-sonnet-5'))
+        # Model switched to local Qwen, content & prompt unchanged -> skip by default
+        self.assertFalse(_needs_reanalysis(art, prev_meta, 'Qwen4-35B-A3B'))
+        # Explicit opt-in flag forces re-analysis on model switch
+        self.assertTrue(_needs_reanalysis(art, prev_meta, 'Qwen4-35B-A3B', reanalyze_on_model_change=True))
+        # Genuine content update still triggers re-analysis even when model also changed
+        edited = SimpleNamespace(url=art.url, title=art.title, summary=art.summary + ' Updated with Q4 data.')
+        self.assertTrue(_needs_reanalysis(edited, prev_meta, 'Qwen4-35B-A3B'))
+        # Prompt change still triggers re-analysis
+        old_prompt_meta = {
+            'model': 'claude-sonnet-5',
+            'input_hash': analysis_input_hash(art.url, art.title, art.summary, 'claude-sonnet-5', prompt_version='v9', prompt_hash='oldhash'),
+        }
+        self.assertTrue(_needs_reanalysis(art, old_prompt_meta, 'Qwen4-35B-A3B'))
+
 
 if __name__ == '__main__':
     unittest.main()

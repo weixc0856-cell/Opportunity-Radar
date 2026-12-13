@@ -138,15 +138,18 @@ class Store:
         with self.connect() as c:
             row=c.execute('SELECT summary_hash FROM article_versions WHERE article_key=? ORDER BY created_at DESC LIMIT 1',(key,)).fetchone()
             return row['summary_hash'] if row else None
-    def analysis_input_hash(self,key):
+    def analysis_meta(self,key):
         with self.connect() as c:
             row=c.execute('SELECT result_json FROM analyses WHERE article_key=?',(key,)).fetchone()
-            if not row: return None
+            if not row: return {}
             try:
                 payload=json.loads(row['result_json'])
-                return payload.get('meta',{}).get('input_hash')
+                meta=payload.get('meta')
+                return meta if isinstance(meta,dict) else {}
             except (ValueError,TypeError):
-                return None
+                return {}
+    def analysis_input_hash(self,key):
+        return self.analysis_meta(key).get('input_hash')
     def save_analysis(self,key,result,score,meta=None):
         payload={'analysis':result,'scoring':score}
         if meta: payload['meta']=meta
