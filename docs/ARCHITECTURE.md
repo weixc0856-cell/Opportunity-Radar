@@ -1,6 +1,6 @@
 # Architecture
 
-1. FreshRSS manages approved subscriptions; `radar_fetcher.py` concurrently fetches approved direct RSS/Atom sources (`direct:<source_id>`) in a separate bounded slice (balanced per source, deduped by URL) so high-volume FreshRSS feeds cannot starve curated newsletters/essays.
+1. FreshRSS manages approved subscriptions (guarded by `OR_FRESHRSS_MAX_AGE_DAYS`, default 14 days on normal daily runs, disabled when explicit `OR_SAMPLE_SINCE`/`OR_SAMPLE_UNTIL` is set); `radar_fetcher.py` concurrently fetches approved direct RSS/Atom sources (`direct:<source_id>`) in a separate bounded slice (168h lookback, 4,500-char body cap, max 2 per source, up to 20 per run, deduped by URL) so high-volume FreshRSS feeds cannot starve curated newsletters/essays.
 2. `freshrss_client.py` reads the FreshRSS Fever API; it does not crawl arbitrary sites.
 3. `source_policy.py` reads the local source register. Keep FreshRSS subscriptions limited to approved sources.
 4. `analyzer.py` sends one article at a time to the model (production prompt `prompts/analyst_v10.md`; v9/v8 kept for rollback). On the Anthropic route it marks the

@@ -215,13 +215,17 @@ def weekly_high_signal_items(conn, start_s, end_s, limit=40, max_per_source=5):
         else:
             ev = str(scoring.get('evidence_level') or payload.get('evidence_level') or '').lower()
             ev_label = {'full_text': 'E2', 'summary': 'E1'}.get(ev, 'E0')
+        if ev_label == 'E0':
+            continue
         rel = str(analysis.get('relevance') or '').strip().lower()
         rel_rank = {'core': 0, 'adjacent': 1, 'peripheral': 2, 'none': 3}.get(rel, 2)
         narrow_penalty = 1 if _is_narrow_engineering(item_like) else 0
         tier_rank = 0 if status == 'priority' else 1
         date_val = str(row['published'] or row['analyzed_at'] or '')[:10]
         title = strip_field_prefix(analysis.get('action_title') or row['title'] or '')
-        core_fact = strip_field_prefix(analysis.get('summary_zh') or analysis.get('so_what') or row['title'] or '')
+        core_fact = strip_field_prefix(analysis.get('summary_zh') or '')
+        if not core_fact:
+            continue
         so_what = strip_field_prefix(analysis.get('so_what') or '')
         candidates.append((
             (narrow_penalty, tier_rank, rel_rank, -(row['score'] or 0), date_val),
@@ -270,7 +274,7 @@ def synthesize_weekly(items, start_s, end_s, llm_call=None, min_signal_threshold
             f"# OPPORTUNITY RADAR · WEEKLY SYNTHESIS\n"
             f"**周期：** {start_s[:10]} 至 {end_s[:10]} ｜ **分析样本：** 本周高信噪比线索 {total} 条\n\n"
             f"> **本周安静信号：** 本周累计高价值（T1/T2）线索仅 {total} 条（低于阈值 {min_signal_threshold} 条）。"
-            f"行业无显著结构性变化，建议专注既定研发与创作计划，无需额外开拓新方向。\n"
+            f"样本不足，暂不判断行业趋势。\n"
         )
         return {'status': 'quiet', 'count': total, 'threshold': min_signal_threshold, 'markdown': quiet_md}
     if llm_call is None:
@@ -280,8 +284,10 @@ def synthesize_weekly(items, start_s, end_s, llm_call=None, min_signal_threshold
         'start_date': start_s[:10],
         'end_date': end_s[:10],
         'total_weekly_count': total,
-        'items': items,
-    }, ensure_ascii=False, indent=2)
+        # Keep previous interpretations and tracking URLs out of the evidence.
+        'items': [{k: item.get(k, '') for k in ('date', 'source', 'evidence_level', 'title', 'core_fact')}
+                  for item in items],
+    }, ensure_ascii=False, separators=(',', ':'))
     markdown = _strip_markdown_fences(llm_call(system_prompt, payload))
     return {'status': 'synthesized', 'count': total, 'threshold': min_signal_threshold, 'markdown': markdown}
 

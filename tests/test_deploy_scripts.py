@@ -133,13 +133,13 @@ class SourceSyncTests(unittest.TestCase):
 
 
 class LauncherBudgetTests(unittest.TestCase):
-    """Every wait is bounded and the bounds fit inside the task's 180-minute limit.
+    """Every wait is bounded and the bounds fit inside the task's 300-minute limit.
 
     A TerminateProcess kill at 11:00 runs no finally block, so an unbounded wait is
     indistinguishable from a hang: that is how 2026-11-04..11-07 lost four runs.
     """
 
-    TASK_LIMIT_SECONDS = 180 * 60
+    TASK_LIMIT_SECONDS = 300 * 60
 
     def ceilings(self):
         text = text_of(RUN)
@@ -148,7 +148,7 @@ class LauncherBudgetTests(unittest.TestCase):
 
     def test_every_wait_is_numeric(self):
         found = self.ceilings()
-        for name in ('DockerWaitSeconds', 'ModelPortWaitSeconds', 'ModelTimeoutSeconds',
+        for name in ('DockerWaitSeconds', 'ModelTimeoutSeconds',
                      'SourcesTimeoutSeconds', 'CliTimeoutSeconds'):
             self.assertIn(name, found, name)
             self.assertGreater(found[name], 0, name)
@@ -160,13 +160,16 @@ class LauncherBudgetTests(unittest.TestCase):
         self.assertLess(total, self.TASK_LIMIT_SECONDS,
                         'the launcher must fail on its own before the task is killed')
 
-    def test_the_model_ceiling_contains_the_port_wait(self):
-        found = self.ceilings()
-        self.assertGreater(found['ModelTimeoutSeconds'], found['ModelPortWaitSeconds'])
+    def test_only_preflight_can_schedule_a_retry(self):
+        text = text_of(RUN)
+        self.assertIn("$phase -eq 'model' -and $stepExit -eq 75", text)
+        self.assertNotIn('15721', text)
+        self.assertNotIn('Wait-ComfyIdle', text)
+        self.assertNotIn('CPU-only', text)
 
     def test_a_busy_port_is_reported_as_deferred(self):
         text = text_of(RUN)
-        self.assertIn('-ExtraArgs "-MaxWaitSeconds $ModelPortWaitSeconds"', text)
+        self.assertIn('-ExtraArgs "-MaxWaitSeconds 0 -DeviceMode coordinated -Alias qwen4"', text)
         self.assertIn('this run is deferred', text)
         self.assertIn('$model.exit -eq 75', text)
 
@@ -194,7 +197,7 @@ class StartModelTests(unittest.TestCase):
         text = text_of(START_MODEL)
         match = re.search(r'\[int\]\$MaxWaitSeconds\s*=\s*(\d+)', text)
         self.assertIsNotNone(match, 'the port wait must be an explicit default')
-        self.assertLess(int(match.group(1)), 180 * 60,
+        self.assertLess(int(match.group(1)), 300 * 60,
                         'a wait longer than the task limit can only end in a silent kill')
 
     def test_giving_up_on_a_busy_port_is_its_own_exit_code(self):

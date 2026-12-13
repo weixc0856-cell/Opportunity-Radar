@@ -110,6 +110,20 @@ class Store:
                            "WHERE a.event_key=? AND a.article_key<>? AND a.source_name IS NOT NULL",
                            (event_key,article_key)).fetchall()
         return {r['source_name'] for r in rows if (r['source_name'] or '').strip()}
+    def analyzed_inputs(self, keys):
+        """Read previously analyzed source fingerprints with one connection."""
+        keys = list(dict.fromkeys(keys))
+        result = {}
+        with self.connect() as c:
+            for start in range(0, len(keys), 400):
+                chunk = keys[start:start+400]
+                placeholders = ','.join('?' for _ in chunk)
+                rows = c.execute(f"""SELECT a.article_key, a.title, a.summary_hash
+                    FROM articles a JOIN analyses b ON a.article_key=b.article_key
+                    WHERE a.article_key IN ({placeholders})""", chunk)
+                result.update((key, (title, digest)) for key, title, digest in rows)
+        return result
+
     def analyzed(self,key):
         with self.connect() as c: return c.execute('SELECT 1 FROM analyses WHERE article_key=?',(key,)).fetchone() is not None
     def save_article(self,a,key,source_id=''):
@@ -138,15 +152,18 @@ class Store:
         with self.connect() as c:
             row=c.execute('SELECT summary_hash FROM article_versions WHERE article_key=? ORDER BY created_at DESC LIMIT 1',(key,)).fetchone()
             return row['summary_hash'] if row else None
-    def analysis_input_hash(self,key):
+    def analysis_meta(self,key):
         with self.connect() as c:
             row=c.execute('SELECT result_json FROM analyses WHERE article_key=?',(key,)).fetchone()
-            if not row: return None
+            if not row: return {}
             try:
                 payload=json.loads(row['result_json'])
-                return payload.get('meta',{}).get('input_hash')
+                meta=payload.get('meta')
+                return meta if isinstance(meta,dict) else {}
             except (ValueError,TypeError):
-                return None
+                return {}
+    def analysis_input_hash(self,key):
+        return self.analysis_meta(key).get('input_hash')
     def save_analysis(self,key,result,score,meta=None):
         payload={'analysis':result,'scoring':score}
         if meta: payload['meta']=meta

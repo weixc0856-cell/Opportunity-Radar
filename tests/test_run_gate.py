@@ -48,6 +48,7 @@ def settings_for(tmp):
         base = Settings.from_env()
     return dataclasses.replace(base, db_path=env['OR_DB_PATH'], report_dir=env['OR_REPORT_DIR'],
                                log_path=env['OR_LOG_PATH'], max_articles=10,
+                               freshrss_max_age_days=0,
                                alert_after_failures=1)
 
 

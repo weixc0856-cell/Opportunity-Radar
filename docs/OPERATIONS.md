@@ -8,11 +8,11 @@
 | Local model | `http://127.0.0.1:8080/v1` | `.\deploy\windows\start-model.ps1` | stop the pid in `reports\llama-server.pid` |
 | Admin UI | `http://127.0.0.1:8090` | `.\deploy\windows\start-admin.ps1` | Ctrl+C |
 
-The production analysis prompt is `prompts/analyst_v9.md` (`OR_PROMPT_PATH`); v8 is rollback; v7 and v6 are retained.
-The project model instance is **CPU-only** (`-ngl 0`, 64K context, q8_0 not needed on CPU).
-The 8 GB Arc A750 is reserved for ComfyUI. The GPU/MoE split measured ~0.8 tok/s at 64K on
-2026-11-03; the CPU-only instance measured ~10.8 tok/s on the same model. Do not raise the
-timeout to hide a throughput problem.
+The production analysis prompt is `prompts/analyst_v10.md` (`OR_PROMPT_PATH`); v9/v8/v7/v6 are retained for rollback.
+`start-model.ps1` defaults to `-DeviceMode auto` (64K context, `--lazy-mode on`, `-t 8 -tb 16`, `--cache-idle-slots`):
+when ComfyUI (8188/8189) is not listening AND `Vulkan0` reports >= 5500 MiB free VRAM, it runs Vulkan GPU-MoE
+(`-ngl 99 --cpu-moe -ot per_layer_token_embd=CPU -ctk q8_0 -ctv q8_0`, ~15.3 tok/s); otherwise it falls back to
+CPU-only (`-ngl 0`, ~8.8 tok/s, 0 VRAM) so ComfyUI never OOMs. Do not raise the timeout to hide a throughput problem.
 
 Only one llama-server may use 8080. `start-model.ps1` waits for a foreign listener, never
 opens a second port and never kills another process. `run-digest.ps1` stops only the server
@@ -30,8 +30,8 @@ contract. Two setups are known to work:
 
 | Backend | `OR_LLM_API_STYLE` | `OR_LLM_BASE_URL` | `OR_LLM_MODEL` | `OR_LLM_MAX_TOKENS` |
 |---|---|---|---|---|
-| Local llama-server (CPU-only) | `openai` | `http://127.0.0.1:8080/v1` | `Qwen3-30B-A3B-Instruct-2507-Q4_K_M` | `1400` |
-| cc-switch proxy, Claude Code route | `anthropic` | `http://127.0.0.1:15721/v1` | `claude-sonnet-5` | `4000` |
+| Local llama-server (`Qwen4-35B-A3B`, **production**) | `openai` | `http://127.0.0.1:8080/v1` | `Qwen4-35B-A3B` | `3200` |
+| cc-switch proxy, Claude Code route (backup) | `anthropic` | `http://127.0.0.1:15721/v1` | `claude-sonnet-5` | `8000` |
 
 `OR_LLM_API_STYLE` picks the wire protocol: `openai` posts to `{base}/chat/completions`,
 `anthropic` posts to `{base}/messages` (top-level `system`, `x-api-key` +

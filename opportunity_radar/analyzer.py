@@ -425,7 +425,7 @@ class LocalAnalyzer:
         except (ValueError,json.JSONDecodeError):
             # Retry with a larger budget and explicit brevity: long articles otherwise get cut off mid-string.
             compact=(self.system+' Return raw JSON only, no markdown fences. Escape every double quote and backslash inside string values.'
-                     ' Keep summary_zh under 120 characters; at most 6 facts, 4 inferences, 4 gaps and 3 actions,'
+                     ' Keep summary_zh under 90 characters; at most 3 facts, 1 inference, 1 gap and 1 action,'
                      ' each text under 200 characters. Do not repeat the article text.')
             try:
                 raw=self._call([{'role':'system','content':compact},{'role':'user','content':'Reformat the following into the required JSON schema without adding facts:\n'+raw[:6000]}],

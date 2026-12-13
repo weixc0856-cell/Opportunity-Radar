@@ -219,7 +219,8 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(res['status'], 'synthesized')
         self.assertFalse(res['markdown'].startswith('```'))
         self.assertEqual(len(seen_payloads), 1)
-        self.assertIn('首席战略与研究合伙人', seen_payloads[0][0])
+        self.assertIn('商业简报的研究编辑', seen_payloads[0][0])
+        self.assertNotIn('so_what', seen_payloads[0][1])
         self.assertIn('signal 0', seen_payloads[0][1])
         report = self._build()
         report['synthesis'] = res

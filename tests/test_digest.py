@@ -270,8 +270,8 @@ class EmailEditionTests(unittest.TestCase):
 
  def test_email_edition_omits_appendices(self):
   _,body=render_digest(self._items(),stats(fetched=1,analyzed=1,model='claude-sonnet-5',prompt_version='10',prompt_hash='abc12345'),'2026-10-20',include_appendix=False)
-  self.assertIn('今日认知主线',body)
-  self.assertIn('深度信号（商业逻辑与认知破壁）',body)
+  self.assertIn('今日导读',body)
+  self.assertIn('重点解读',body)
   for removed in ('三、证据与方法','四、附录 D','五、附录 A','六、附录 B','七、附录 C','提示词 v10','abc12345','完成标准','切入点'):
    self.assertNotIn(removed,body)
   self.assertIn('已归档至本地数据库',body)
@@ -289,11 +289,11 @@ class EmailEditionTests(unittest.TestCase):
   self.assertIn('1. [综合信号] high value signal',body)
   self.assertIn(long_insight,body)
   self.assertNotIn('…',body)
-  self.assertIn('商业与经济速览（30 秒拓宽视野）',body)
+  self.assertIn('商业与经济速览',body)
   self.assertIn('行业风向测试：大厂试水新入口，保持关注',body)
   self.assertNotIn('DealBook 空谈峰会',body)
   self.assertNotIn('noise pr',body)
-  self.assertIn('已自动过滤 2 篇无实质数据的峰会空谈、统计预告及品牌赞助噪音',body)
+  self.assertIn('本期获取 4 篇，新分析 4 篇，邮件选入 2 条',body)
 
  def test_email_edition_strips_duplicated_field_prefixes_and_dedupes_same_story(self):
   t1=validation_item('priority',88,'AWS AgentCore payments')
@@ -337,6 +337,47 @@ class EmailEditionTests(unittest.TestCase):
   self.assertIn('美国宏观消费分化',body)
   # Prolific Blog gets capped at 2 before backfilling, so BEA News appears ahead of Blog post 2/3
   self.assertLess(body.index('美国宏观消费分化'),body.index('单源观点 2'))
+
+ def test_email_funnel_prioritizes_fresh_items_and_preserves_cross_domain_macro_signals(self):
+  stale_t1=validation_item('priority',95,'Old Ignite Keynote')
+  stale_t1['published']='2026-11-17T08:00:00+00:00'
+  stale_t1['source_name']='Microsoft Blog'
+  stale_t1['intelligence_lines']='technology_research'
+  stale_t1['analysis']['action_title']='旧月度发布会回顾'
+  stale_t1['analysis']['relevance']='core'
+
+  fresh_tech=[]
+  for i in range(6):
+   it=validation_item('priority',88-i,f'Fresh AI Launch {i}')
+   it['published']='2026-12-11T08:00:00+00:00'
+   it['source_name']=f'Tech Source {i}'
+   it['url']=f'https://tech{i}.example/a'
+   it['intelligence_lines']='technology_research'
+   it['analysis']['action_title']=f'新鲜 AI 商业进展 {i}'
+   it['analysis']['relevance']='core'
+   fresh_tech.append(it)
+
+  macro=item('watch',72,'FRED Treasury Convenience Yield')
+  macro['published']='2026-12-10T08:00:00+00:00'
+  macro['source_name']='FRED Blog'
+  macro['url']='https://fred.example/1'
+  macro['intelligence_lines']='macro_economy'
+  macro['analysis']={'action_title':'美债便利收益率下降','so_what':'央行买盘未能托住安全资产溢价','relevance':'adjacent','actionability':'monitor'}
+
+  empty_notice=item('watch',70,'District Plan')
+  empty_notice['published']='2026-12-11T08:00:00+00:00'
+  empty_notice['source_name']='Local Gov'
+  empty_notice['url']='https://local.example/1'
+  empty_notice['intelligence_lines']='policy_regulation'
+  empty_notice['analysis']={'action_title':'某区规划仅发布解读标题，未披露任何可量化项目与投入','so_what':'仅发布解读标题','relevance':'adjacent','actionability':'monitor'}
+
+  from opportunity_radar.digest import email_funnel
+  res=email_funnel([stale_t1,*fresh_tech,macro,empty_notice],date_label='2026-12-12')
+  t1_titles=[x['title'] for x in res['t1']]
+  t2_titles=[x['headline'] for x in res['t2']]
+  self.assertNotIn('旧月度发布会回顾',t1_titles)
+  self.assertIn('美债便利收益率下降',t2_titles)
+  self.assertNotIn('某区规划仅发布解读标题，未披露任何可量化项目与投入',t1_titles+t2_titles)
 
  def test_email_edition_keeps_excluded_counts_visible(self):
   it=item('priority',94,'supply'); it['distribution']='deferred'

@@ -176,17 +176,18 @@ def enabled_sources(config: dict) -> list[dict]:
             if s.get('enabled') and str(s.get('permission_status') or '') == 'approved']
 
 
-def source_objects(config: dict) -> list[Source]:
+def source_objects(config: dict, include_disabled: bool = False) -> list[Source]:
     """Synthetic registry rows so scoring, caps and lineage see a real source."""
     out = []
-    for s in enabled_sources(config):
+    rows = (config.get('sources') or []) if include_disabled else enabled_sources(config)
+    for s in rows:
         sid = str(s.get('source_id') or '')
         url = str(s.get('channel_url') or s.get('video_url') or s.get('search_query') or '')
         if not sid:
             continue
         out.append(Source(
             source_id=sid, name=str(s.get('name') or sid), homepage=url, feed_url=url,
-            access_method='youtube_transcript', permission_status='approved', enabled=True,
+            access_method='youtube_transcript', permission_status=str(s.get('permission_status') or 'approved'), enabled=bool(s.get('enabled')),
             freshrss_feed_id='', source_type='youtube',
             provenance_class=str(s.get('provenance_class') or 'first_party'),
             canonical_domain='youtube.com', terms_url=str(s.get('terms_url') or YOUTUBE_TERMS),
